@@ -96,6 +96,8 @@ The Harness Converter follows a 4-stage processing pipeline:
 *   **Directory Management**:
     *   Process entire directory trees recursively
     *   Maintain directory structure in output
+    *   Collision-safe output naming: tools whose docs require a flat rules directory (Kilo Code, Augment Code) fold the source's relative subdirectory into the filename (`subdir__name.md`), so two same-named rules in different subdirectories cannot silently overwrite each other; any generated filename that would overwrite an earlier output of the same run is reported as a warning (last writer wins) instead of failing silently
+    *   Per-file mode (`convert_file`) merges generated masters and bundles: N sequential conversions of one output directory accumulate `@imports` in GEMINI.md / QWEN.md / CLAUDE.md and accumulate rule bodies in AGENTS.md / `.rules` / `.junie/AGENTS.md` / CODEBUDDY.md (idempotent — re-converting a rule never duplicates it)
     *   Smart output directory selection
     *   Copy non-template files to output directories
 

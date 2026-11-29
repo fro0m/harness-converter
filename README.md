@@ -182,7 +182,9 @@ all_outputs = convert_directory("cooked_rules_template", output_dir="dist")
 
 - Installs **every** top-level bundle entry: all harness directories (`.agent/`, `.augment/`, `.claude/`, `.clinerules/`, `.codebuddy/`, `.codex/`, `.cursor/`, `.devin/`, `.gemini/`, `.junie/`, `.kiro/`, `.kilo/`, `.kilocode/`, `.qoder/`, `.qwen/`, `.roo/`, `.trae/`, `.rules`), `AGENTS.md`, `CODEBUDDY.md`, `kilo.jsonc`, and anything else the converter copied through.
 - By default **copies**; `--link` **symlinks** each entry so the target always reflects the live toolkit without reinstalling.
-- Merges `.github/instructions/` into an existing real `.github/` (never clobbers your workflows), force-replaces the other generated entries, and verifies every referenced path resolves.
+- Merges `.github/instructions/` into an existing real `.github/` (never clobbers your workflows), force-replaces the other generated entries.
+- **Verifies the installed files in the target** — every rule file the bundle contains must exist in the target with byte-identical content (missing or diverging files fail the install), then every referenced path in the *installed* files must resolve. `VERIFY_ONLY=1` runs just these checks against an already-installed target (no conversion, no install) — handy for auditing an existing install.
+- Flat rules directories (Kilo Code, Augment Code) get collision-safe filenames: same-named rules from different subdirectories become `subdir__name.md` instead of silently overwriting each other.
 - Non-interactive and idempotent: re-running cleanly updates the target.
 
 ```bash
@@ -194,6 +196,9 @@ all_outputs = convert_directory("cooked_rules_template", output_dir="dist")
 
 # Install a pre-built bundle only (skip conversion)
 INSTALL_BUNDLE=/path/to/bundle ./install_harness.sh /path/to/toolkit /path/to/target/project
+
+# Audit an existing install (verify installed files + references only)
+VERIFY_ONLY=1 ./install_harness.sh /path/to/toolkit /path/to/target/project
 ```
 
 ## FAQ
@@ -218,8 +223,13 @@ Pure Python + pathlib-friendly paths; runs anywhere Python 3.8+ runs (Linux, mac
 ```bash
 poetry install                 # or pip install -e .
 
-# Unit tests (frontmatter helpers, escaping regression, converter equivalence)
-python -m pytest tests/test_frontmatter.py -v
+# Unit tests (frontmatter helpers, escaping regression, converter equivalence,
+# collision-safe flat naming, per-file master/bundle merging)
+python -m pytest tests/ -v
+
+# End-to-end installer tests (copy + symlink modes, tamper detection,
+# broken references, empty bundle)
+tests/test_install_harness.sh
 
 # End-to-end demo conversion (writes golden outputs + a full project conversion)
 python tests/test_converter.py

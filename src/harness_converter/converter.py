@@ -959,6 +959,66 @@ _ALIASES: Dict[str, str] = {
 }
 
 
+def _merge_master_imports(master_path: str, title: str, import_rel: str) -> None:
+    """
+    Merge one '@import' into a master file, preserving imports already recorded
+    there (idempotent).
+
+    Per-file conversion runs N convert_file() calls against the same output
+    directory; rewriting the master file with only the current rule's import
+    would leave every earlier rule unimported (Trello C7KpqFpg), so the
+    existing '@'-lines are read back and the new one is appended only if
+    absent. The master file is generated output — it is rewritten to the
+    canonical '<title>\\n\\n@...' shape each time.
+
+    Args:
+        master_path: Path of the master file (GEMINI.md, QWEN.md, CLAUDE.md)
+        title: Canonical first-line title of the master file
+        import_rel: Import path relative to the master file's directory
+    """
+    existing_imports: List[str] = []
+    if os.path.exists(master_path):
+        with open(master_path, 'r', encoding='utf-8') as f:
+            for line in f:
+                line = line.rstrip("\n")
+                if line.startswith("@"):
+                    existing_imports.append(line)
+    new_import = f"@{import_rel}"
+    if new_import not in existing_imports:
+        existing_imports.append(new_import)
+    lines = [f"{title}\n\n"]
+    lines.extend(f"{rel}\n" for rel in existing_imports)
+    _save_text_file("".join(lines), master_path)
+
+
+def _merge_bundle_content(bundle_path: str, content: str) -> None:
+    """
+    Merge one rule's content into a single-file (concatenated) target,
+    preserving rules already recorded there (idempotent).
+
+    Per-file conversion runs N convert_file() calls against the same output
+    directory; rewriting the file with only the current rule's body would
+    silently drop every earlier rule (Trello C7KpqFpg), so the existing
+    content is read back and the new body is appended only if not already
+    present (exact-match).
+
+    Args:
+        bundle_path: Path of the concatenated file (AGENTS.md, .rules, ...)
+        content: The single rule's rendered content to merge in
+    """
+    existing = ""
+    if os.path.exists(bundle_path):
+        with open(bundle_path, 'r', encoding='utf-8') as f:
+            existing = f.read()
+    if content.strip() and content in existing:
+        return  # already present — idempotent re-conversion
+    if content.strip():
+        merged = (existing.rstrip("\n") + "\n\n" + content) if existing.strip() else content
+    else:
+        merged = existing  # nothing to add; keep (or create) the file as is
+    _save_text_file(merged, bundle_path)
+
+
 def convert_file(input_path_str: str, output_dir_str: Optional[str] = None) -> Dict[str, str]:
     """
     Convert a single template file to all target formats.
@@ -1001,20 +1061,22 @@ def convert_file(input_path_str: str, output_dir_str: Optional[str] = None) -> D
                 import_base = os.path.join(base_for_output, *import_base_parts)
                 master_imports[key].append(os.path.relpath(output_path, import_base))
 
-        # Gemini CLI / Qwen Code / Claude Code master files (@imports)
+        # Gemini CLI / Qwen Code / Claude Code master files (@imports).
+        # Merge into any existing master so N sequential convert_file() calls
+        # accumulate imports instead of clobbering them (Trello C7KpqFpg).
         for key, imports in master_imports.items():
             _, master_parts, _, title = _MASTER_IMPORT_TARGETS[key]
             master_path = os.path.join(base_for_output, *master_parts)
-            lines = [f"{title}\n\n"]
-            lines.extend(f"@{rel}\n" for rel in imports)
-            _save_text_file("".join(lines), master_path)
+            _merge_master_imports(master_path, title, imports[0])
             outputs[key] = master_path
 
         # Bundle files (single concatenated file per target: Codex AGENTS.md,
-        # Zed .rules, Junie guidelines, TRAE project rules)
+        # Zed .rules, Junie .junie/AGENTS.md, CodeBuddy CODEBUDDY.md).
+        # Merge into any existing bundle so N sequential convert_file() calls
+        # accumulate rules instead of clobbering them (Trello C7KpqFpg).
         for key, (file_parts, converter) in _BUNDLE_TARGETS.items():
             bundle_path = os.path.join(base_for_output, *file_parts)
-            _save_text_file(converter(mdc_content), bundle_path)
+            _merge_bundle_content(bundle_path, converter(mdc_content))
             outputs[key] = bundle_path
 
         # ZCode shares the identical AGENTS.md written for Codex above
@@ -1091,6 +1153,10 @@ def convert_directory(input_dir_str: str, output_dir_str: Optional[str] = None) 
     results["copied"] = []
     master_imports: Dict[str, List[str]] = {key: [] for key in _MASTER_IMPORT_TARGETS}
     bundle_parts: Dict[str, List[str]] = {key: [] for key in _BUNDLE_TARGETS}
+    # Every rule output path written during this run, used to warn when a
+    # generated filename would overwrite an earlier one (last writer wins)
+    # instead of failing silently (Trello P4YQveOV).
+    rule_outputs_seen: set = set()
 
     if not os.path.isdir(input_dir_abs):
         print(f"Info: Input directory not found at {input_dir_abs}. No files will be converted from this path.")
@@ -1122,7 +1188,21 @@ def convert_directory(input_dir_str: str, output_dir_str: Optional[str] = None) 
                     output_subdir = os.path.join(base_for_output, *dir_parts)
                     if not flat:
                         output_subdir = os.path.join(output_subdir, normalized_rel_path_from_input)
-                    output_path = os.path.join(output_subdir, input_file_base + suffix)
+                    # Flat targets (tools whose docs only discover files directly
+                    # inside their rules directory) fold the source's relative
+                    # subdirectory into the filename, so two rules named the same
+                    # in different subdirectories cannot silently overwrite each
+                    # other (Trello P4YQveOV).
+                    rule_base = input_file_base
+                    if flat and normalized_rel_path_from_input:
+                        prefix = normalize_file_base_name(
+                            normalized_rel_path_from_input.replace(os.sep, "__"))
+                        rule_base = prefix + "__" + input_file_base
+                    output_path = os.path.join(output_subdir, rule_base + suffix)
+                    if output_path in rule_outputs_seen:
+                        print(f"Warning: generated rule output overwrites an earlier "
+                              f"output from this run (last writer wins): {output_path}")
+                    rule_outputs_seen.add(output_path)
                     _save_text_file(converter(mdc_content), output_path)
                     results[key].append(output_path)
 
@@ -1150,15 +1230,21 @@ def convert_directory(input_dir_str: str, output_dir_str: Optional[str] = None) 
     for key, imports in master_imports.items():
         _, master_parts, _, title = _MASTER_IMPORT_TARGETS[key]
         master_path = os.path.join(base_for_output, *master_parts)
+        if master_path in rule_outputs_seen:
+            print(f"Warning: master file overwrites a rule output from this run: {master_path}")
+        rule_outputs_seen.add(master_path)
         lines = [f"{title}\n\n"]
         lines.extend(f"@{rel}\n" for rel in imports)
         _save_text_file("".join(lines), master_path)
         results[key].append(master_path)
 
     # Write bundle files (single concatenated file per target: Codex AGENTS.md,
-    # Zed .rules, Junie guidelines, TRAE project rules)
+    # Zed .rules, Junie .junie/AGENTS.md, CodeBuddy CODEBUDDY.md)
     for key, (file_parts, _) in _BUNDLE_TARGETS.items():
         bundle_path = os.path.join(base_for_output, *file_parts)
+        if bundle_path in rule_outputs_seen:
+            print(f"Warning: bundle file overwrites a rule output from this run: {bundle_path}")
+        rule_outputs_seen.add(bundle_path)
         _save_text_file("\n\n".join(bundle_parts[key]), bundle_path)
         results[key].append(bundle_path)
 
