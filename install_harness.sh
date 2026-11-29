@@ -9,13 +9,14 @@
 # - Converts <toolkit_dir> via harness-converter into <toolkit_dir>/copy-content-to-prj-directory
 #   (using the given rules_definitions.json, or the toolkit's default).
 # - Installs the ENTIRE bundle into <target_dir> — that is, every top-level entry
-#   produced by the converter: all harness formats (.agent/, .claude/, .clinerules/,
-#   .codex/, .gemini/, .github/instructions/, .kilo/, .kilocode/, .qwen/, .roo/,
-#   .windsurf/, AGENTS.md, kilo.jsonc) plus any other files the converter copied
-#   through. By default it COPIES them; with --link it SYMLINKS each top-level
-#   bundle entry into the target instead (so the harness always reflects the live
-#   toolkit without reinstall). Symlinks are machine-local and should be
-#   gitignored in the target repo.
+#   produced by the converter: all harness formats (.agent/, .augment/, .claude/,
+#   .clinerules/, .codebuddy/, .codex/, .cursor/, .devin/, .gemini/,
+#   .github/instructions/, .junie/, .kiro/, .kilo/, .kilocode/, .qoder/, .qwen/,
+#   .roo/, .trae/, .rules, AGENTS.md, CODEBUDDY.md, kilo.jsonc) plus any other
+#   files the converter copied through. By default it COPIES them; with --link
+#   it SYMLINKS each top-level bundle entry into the target instead (so the
+#   harness always reflects the live toolkit without reinstall). Symlinks are
+#   machine-local and should be gitignored in the target repo.
 # - Force-replaces the generated harness entries in <target_dir> (these are
 #   generated files, never hand-edited). Merges .github/instructions/ into an
 #   existing .github/ rather than clobbering other .github content.
@@ -116,7 +117,10 @@ fi
 #    NOTE: .github is NOT removed wholesale when real — a project may have real
 #    .github/workflows. Only .github/instructions (the harness output) is removed.
 echo "==> Cleaning generated entries in target..."
-GENERATED_TOP=(.agent .claude .clinerules .codex .gemini .kilo .kilocode .qwen .roo .windsurf kilo.jsonc AGENTS.md)
+# Every top-level entry the converter emits (harness dirs + root files).
+# .windsurf/ is kept in the cleanup list for legacy bundles; the converter now
+# emits .devin/ (Devin Desktop, formerly Windsurf).
+GENERATED_TOP=(.agent .augment .claude .clinerules .codebuddy .codex .cursor .devin .gemini .junie .kiro .kilo .kilocode .qoder .qwen .roo .trae .windsurf .rules kilo.jsonc AGENTS.md CODEBUDDY.md)
 for d in "${GENERATED_TOP[@]}"; do
   if [ -L "$TARGET/$d" ] || [ -e "$TARGET/$d" ]; then rm -rf "$TARGET/$d"; fi
 done
@@ -235,12 +239,20 @@ RULE_FILE_GLOBS=(
   ".agent/rules/"*.md
   ".clinerules/"*.md
   ".roo/rules/"*.md
-  ".windsurf/rules/"*.md
+  ".devin/rules/"*.md
   ".kilocode/rules/"*.md
   ".kilo/rules/"*.md
   ".gemini/"*.md
   ".qwen/"*.md
   ".github/instructions/"*.md
+  ".cursor/rules/"*.mdc
+  ".kiro/steering/"*.md
+  ".qoder/rules/"*.md
+  ".augment/rules/"*.md
+  ".junie/AGENTS.md"
+  ".trae/rules/"*.md
+  ".rules"
+  "CODEBUDDY.md"
 )
 env "${PY_ENV[@]}" "$PY" - "$TARGET" "${RULE_FILE_GLOBS[@]}" <<'PYEOF'
 import sys

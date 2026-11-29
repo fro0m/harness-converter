@@ -35,7 +35,7 @@ def main(source_directory, rules_description_json, output_dir):
     Processing Stages:
     1. Template Variable Substitution - Replace {variable} placeholders with values from JSON
     2. Path and File Validation - Validate all file paths and references in processed rules
-    3. Format Conversion - Convert to VS Code, Roo Code, Windsurf, Cline, Gemini, Kilo Code, Antigravity, Qwen Code, Claude Code, Codex, and ZCode formats, plus the Codex .rules command-policy scaffold
+    3. Format Conversion - Convert to VS Code (and Visual Studio) Copilot, Cursor, Devin Desktop, Roo Code, Cline, Gemini CLI, Kilo Code, Antigravity, Qwen Code, Claude Code, OpenAI Codex, ZCode, Kiro, Zed, JetBrains Junie, TRAE, Qoder, and Augment Code formats, plus the Codex .rules command-policy scaffold
     4. Deployment - Place files in correct directory structure for each tool
     
     Examples:
@@ -101,28 +101,41 @@ def main(source_directory, rules_description_json, output_dir):
             click.echo("✓ All file paths and references are valid")
         
         click.echo("\nStage 3 & 4: Format Conversion and Deployment...")
-        (vscode_converted_files, roo_converted_files, windsurf_converted_files,
-         cline_converted_files, gemini_cli_converted_files, kilo_code_converted_files,
-         antigravity_converted_files, qwen_code_converted_files, claude_code_converted_files,
-         codex_converted_files, zcode_converted_files, codex_rules_converted_files,
-         copied_files) = convert_directory(cooked_rules_dir, output_dir)
+        converted = convert_directory(cooked_rules_dir, output_dir)
+        copied_files = converted.pop("copied", [])
 
-        total_processed = len(vscode_converted_files) + len(copied_files)
+        # Human-readable label per target (alias targets share their target's files)
+        target_labels = {
+            "vscode": "VS Code + GitHub Copilot instructions",
+            "visualstudio": "Visual Studio + GitHub Copilot instructions (shared with VS Code)",
+            "cursor": "Cursor rules",
+            "roo": "Roo Code rules",
+            "devin": "Devin Desktop (Windsurf) rules",
+            "cline": "Cline rules",
+            "gemini_cli": "Gemini CLI rules",
+            "kilo_code": "Kilo Code rules",
+            "kilo_code_legacy": "Kilo Code legacy rules",
+            "antigravity": "Google Antigravity rules",
+            "qwen_code": "Qwen Code rules",
+            "claude_code": "Claude Code rules",
+            "codex": "OpenAI Codex rules",
+            "zcode": "ZCode rules (shared with Codex)",
+            "kiro": "Kiro steering rules",
+            "zed": "Zed rules",
+            "junie": "JetBrains Junie guidelines",
+            "trae": "TRAE rules",
+            "qoder": "Qoder rules",
+            "augment_code": "Augment Code rules",
+            "codebuddy": "CodeBuddy rules",
+            "codex_rules": "Codex .rules scaffold",
+        }
+
+        total_processed = sum(len(files) for files in converted.values()) + len(copied_files)
 
         click.echo(f"✓ Processed {total_processed} files")
-        click.echo(f"✓ Converted {len(vscode_converted_files)} template files")
-        click.echo(f"  - VS Code instructions: {len(vscode_converted_files)} files")
-        click.echo(f"  - Roo Code rules: {len(roo_converted_files)} files")
-        click.echo(f"  - Windsurf rules: {len(windsurf_converted_files)} files")
-        click.echo(f"  - Cline rules: {len(cline_converted_files)} files")
-        click.echo(f"  - Gemini CLI rules: {len(gemini_cli_converted_files)} files")
-        click.echo(f"  - Kilo Code rules: {len(kilo_code_converted_files)} files")
-        click.echo(f"  - Antigravity rules: {len(antigravity_converted_files)} files")
-        click.echo(f"  - Qwen Code rules: {len(qwen_code_converted_files)} files")
-        click.echo(f"  - Claude Code rules: {len(claude_code_converted_files)} files")
-        click.echo(f"  - OpenAI Codex rules: {len(codex_converted_files)} files")
-        click.echo(f"  - ZCode rules: {len(zcode_converted_files)} files")
-        click.echo(f"  - Codex .rules scaffold: {len(codex_rules_converted_files)} files")
+        click.echo(f"✓ Converted {len(converted.get('vscode', []))} template files")
+        for key, files in converted.items():
+            click.echo(f"  - {target_labels.get(key, key)}: {len(files)} files")
         click.echo(f"✓ Copied {len(copied_files)} other files")
         
         click.echo(f"\n✅ Rules conversion completed successfully!")

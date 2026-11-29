@@ -1,15 +1,17 @@
 """
 Converter module that transforms AI coding rules and instruction files (harnesses)
 among different IDEs and AI agentic environments.
-Supports VS Code, Roo Code, Windsurf, Cline, Gemini CLI, Kilo Code, Antigravity,
-Qwen Code, Claude Code, OpenAI Codex, and ZCode.
+Supports VS Code + GitHub Copilot (and Visual Studio), Cursor, Devin Desktop
+(formerly Windsurf), Roo Code, Cline, Gemini CLI, Kilo Code, Google Antigravity,
+Qwen Code, Claude Code, OpenAI Codex, ZCode, Kiro, Zed, TRAE, Qoder, CodeBuddy,
+Augment Code, and JetBrains Junie.
 """
 import os
 import json
 import re
 import shutil
 from pathlib import Path
-from typing import Dict, Any, List, Optional, Tuple
+from typing import Dict, Any, List, Optional, Tuple, Callable
 
 
 def normalize_directory_component(name: str) -> str:
@@ -340,393 +342,204 @@ def parse_mdc_file(file_path: str) -> str:
     return content
 
 
-def _escape_yaml_string(value: str) -> str:
-    """Escapes single quotes for YAML single-quoted strings."""
-    return value.replace("'", "'''")
+def _quote_yaml_single(value: str) -> str:
+    """Quote a scalar as a YAML single-quoted string, doubling embedded quotes.
+
+    In YAML single-quoted scalars a literal ' is escaped by doubling it (''),
+    which keeps values containing ':', '#', or quotes valid in every target
+    tool's frontmatter parser.
+    """
+    return "'" + value.replace("'", "''") + "'"
+
+
+def parse_frontmatter(text: str) -> Tuple[Dict[str, str], str]:
+    """
+    Parse a Cursor MDC source document into (metadata, body).
+
+    Accepts the three source shapes the converter sees:
+    - a JSON object with 'description'/'content' keys (Cursor export shape),
+    - a markdown document with '---' fenced YAML frontmatter,
+    - plain markdown (no metadata; returned as the body with an empty dict).
+
+    Frontmatter values are returned unquoted as strings; only a top-level
+    'description' string is picked up from the JSON shape.
+
+    Args:
+        text: Content of the MDC source document
+
+    Returns:
+        Tuple of (metadata dict, instruction body)
+    """
+    try:
+        data = json.loads(text)
+    except json.JSONDecodeError:
+        data = None
+    if isinstance(data, dict):
+        metadata: Dict[str, str] = {}
+        description = data.get("description")
+        if isinstance(description, str) and description:
+            metadata["description"] = description
+        return metadata, str(data.get("content") or "")
+
+    lines = text.splitlines()
+    if not lines or lines[0].strip() != "---":
+        # No leading '---', so the entire content is the main body
+        return {}, text
+
+    frontmatter_lines: List[str] = []
+    body_lines: List[str] = []
+    in_frontmatter = True
+
+    # Start scanning from the line *after* the first '---'
+    for line in lines[1:]:
+        if in_frontmatter and line.strip() == "---":
+            in_frontmatter = False  # Closing '---' found
+            continue  # Don't add this '---' to body or frontmatter
+        (frontmatter_lines if in_frontmatter else body_lines).append(line)
+
+    if in_frontmatter:
+        # Closing '---' was not found: malformed frontmatter. Treat everything
+        # after the first '---' as body for robustness.
+        return {}, "\n".join(frontmatter_lines)
+
+    metadata = {}
+    for fm_line in frontmatter_lines:
+        if ":" not in fm_line:
+            continue
+        key, val = fm_line.split(":", 1)
+        key, val = key.strip(), val.strip()
+        if not key:
+            continue
+        # Basic unquoting of scalar values
+        if (val.startswith("'") and val.endswith("'")) or \
+           (val.startswith('"') and val.endswith('"')):
+            val = val[1:-1]
+        metadata[key] = val
+    return metadata, "\n".join(body_lines)
+
+
+def render_frontmatter(data: Dict[str, Any]) -> str:
+    """
+    Render a metadata dict as a fenced YAML frontmatter block ('---' lines included).
+
+    Every scalar value is single-quoted (with '' escaping), so descriptions
+    containing ':', '#', or quotes always produce valid YAML. This is the single
+    render path for all frontmatter-emitting targets, which keeps their escaping
+    behavior from diverging.
+
+    Args:
+        data: Metadata dict in the order the keys should appear
+
+    Returns:
+        The frontmatter block text, without a trailing newline
+    """
+    lines = ["---"]
+    for key, value in data.items():
+        lines.append(f"{key}: {_quote_yaml_single(str(value))}")
+    lines.append("---")
+    return "\n".join(lines)
+
+
+def _instruction_document(frontmatter: Dict[str, Any], body: str) -> str:
+    """Assemble a frontmatter block + instruction body document."""
+    return render_frontmatter(frontmatter) + "\n\n" + body.strip()
+
+
+def _plain_markdown_instructions(mdc_content: str) -> str:
+    """Body-only instructions: an optional '# description' header then the body."""
+    metadata, body = parse_frontmatter(mdc_content)
+    parts: List[str] = []
+    description = metadata.get("description")
+    if description:
+        parts.append(f"# {description}")
+        parts.append("")  # Blank line after header
+    parts.append(body.strip())
+    return "\n".join(parts)
 
 
 def convert_to_vscode_instructions(mdc_content: str) -> str:
     """
     Convert MDC content (JSON or YAML-like) to VS Code Copilot instruction file format.
-    The output will have YAML frontmatter with 'description' (if available) and 'files: ["**"]',
+    The output will have YAML frontmatter with 'description' (if available) and 'applyTo: **',
     followed by the main instruction body.
-    
+
     Args:
         mdc_content: Content from the MDC file
-        
+
     Returns:
         Content formatted for VS Code instruction files
     """
-    extracted_description: Optional[str] = None
-    main_body_content_str: str = ""
-
-    try:
-        # Attempt to parse as JSON first
-        data = json.loads(mdc_content)
-        extracted_description = data.get("description")
-        main_body_content_str = data.get("content", "")
-        # Note: 'name' and 'rules' from JSON are not directly used in the new output format
-    except json.JSONDecodeError:
-        # JSON parsing failed, attempt to parse as YAML-like with frontmatter
-        lines = mdc_content.splitlines()
-        
-        if lines and lines[0] == "---":
-            frontmatter_lines: List[str] = []
-            body_lines: List[str] = []
-            in_frontmatter = True
-            
-            # Start scanning from the line *after* the first '---'
-            for i in range(1, len(lines)):
-                if in_frontmatter and lines[i] == "---":
-                    in_frontmatter = False # Closing '---' found
-                    continue # Don't add this '---' to body or frontmatter
-                
-                if in_frontmatter:
-                    frontmatter_lines.append(lines[i])
-                else:
-                    body_lines.append(lines[i])
-            
-            if in_frontmatter: 
-                # Closing '---' was not found, but we started with '---'.
-                # This is malformed. Treat everything after the first '---' as body for robustness.
-                # However, if no actual content follows, this list could be empty.
-                main_body_content_str = "\n".join(frontmatter_lines) # frontmatter_lines here are actually body lines
-            else:
-                 # Properly closed frontmatter was found, parse it
-                for fm_line in frontmatter_lines:
-                    if ":" in fm_line:
-                        key, val = fm_line.split(":", 1)
-                        key = key.strip()
-                        val = val.strip() # Raw value
-                        if key == "description":
-                            # Basic unquoting for description
-                            if (val.startswith("'") and val.endswith("'")) or \
-                               (val.startswith('"') and val.endswith('"')):
-                                extracted_description = val[1:-1]
-                            else:
-                                extracted_description = val
-                        # Other frontmatter keys like 'name', 'globs', 'alwaysApply' are ignored
-                main_body_content_str = "\n".join(body_lines)
-
-        else:
-            # No leading '---', so assume the entire content is the main body
-            main_body_content_str = mdc_content
-
-    # Construct the output in VS Code instruction file format
-    output_lines: List[str] = []
-    output_lines.append("---")
-    
-    if extracted_description:
-        output_lines.append(f"description: '{_escape_yaml_string(extracted_description)}'")
-    
-    output_lines.append('applyTo: "**"') # This ensures applyTo: "**"
-    
-    output_lines.append("---")
-    output_lines.append("") # Blank line after frontmatter block
-    
-    # Append the main body content, stripping only leading/trailing whitespace from the whole block
-    output_lines.append(main_body_content_str.strip())
-            
-    return "\n".join(output_lines)
+    metadata, body = parse_frontmatter(mdc_content)
+    frontmatter: Dict[str, Any] = {"applyTo": "**"}
+    if metadata.get("description"):
+        frontmatter = {"description": metadata["description"], "applyTo": "**"}
+    return _instruction_document(frontmatter, body)
 
 
-def save_vscode_instructions(instructions_content: str, output_path: str) -> None:
+
+
+def convert_to_devin_instructions(mdc_content: str) -> str:
     """
-    Save VS Code instructions to a file.
-    
-    Args:
-        instructions_content: Content for the instructions file
-        output_path: Path to save the instructions file
-    """
-    # Create parent directories if they don't exist
-    os.makedirs(os.path.dirname(output_path), exist_ok=True)
-    
-    with open(output_path, 'w', encoding='utf-8') as f:
-        f.write(instructions_content)
+    Convert MDC content to Devin Desktop rules format (formerly Windsurf).
+    Rules are markdown files in .devin/rules/ with YAML frontmatter
+    (trigger: always_on, description, globs) followed by the main instruction
+    body. The Windsurf editor was folded into Cognition's Devin Desktop
+    (https://devin.ai/desktop); .devin/rules/ is the preferred location and
+    takes precedence over the legacy .windsurf/rules/ fallback.
 
+    See: https://docs.devin.ai/desktop/devin-desktop-faq
 
-def convert_to_windsurf_instructions(mdc_content: str) -> str:
-    """
-    Convert MDC content to Windsurf rules format.
-    Windsurf rules have YAML frontmatter with trigger: always_on, description, and globs: **/*
-    followed by the main instruction body.
-    
     Args:
         mdc_content: Content from the MDC file
-        
+
     Returns:
-        Content formatted for Windsurf rules files
+        Content formatted for Devin Desktop rules files
     """
-    extracted_description: Optional[str] = None
-    main_body_content_str: str = ""
-
-    try:
-        # Attempt to parse as JSON first
-        data = json.loads(mdc_content)
-        extracted_description = data.get("description")
-        main_body_content_str = data.get("content", "")
-        # Note: 'name' and 'rules' from JSON are not directly used in the new output format
-    except json.JSONDecodeError:
-        # JSON parsing failed, attempt to parse as YAML-like with frontmatter
-        lines = mdc_content.splitlines()
-        
-        if lines and lines[0] == "---":
-            frontmatter_lines: List[str] = []
-            body_lines: List[str] = []
-            in_frontmatter = True
-            
-            # Start scanning from the line *after* the first '---'
-            for i in range(1, len(lines)):
-                if in_frontmatter and lines[i] == "---":
-                    in_frontmatter = False # Closing '---' found
-                    continue # Don't add this '---' to body or frontmatter
-                
-                if in_frontmatter:
-                    frontmatter_lines.append(lines[i])
-                else:
-                    body_lines.append(lines[i])
-            
-            if in_frontmatter: 
-                # Closing '---' was not found, but we started with '---'.
-                # This is malformed. Treat everything after the first '---' as body for robustness.
-                main_body_content_str = "\n".join(frontmatter_lines)
-            else:
-                 # Properly closed frontmatter was found, parse it
-                for fm_line in frontmatter_lines:
-                    if ":" in fm_line:
-                        key, val = fm_line.split(":", 1)
-                        key = key.strip()
-                        val = val.strip() # Raw value
-                        if key == "description":
-                            # Basic unquoting for description
-                            if (val.startswith("'") and val.endswith("'")) or \
-                               (val.startswith('"') and val.endswith('"')):
-                                extracted_description = val[1:-1]
-                            else:
-                                extracted_description = val
-                main_body_content_str = "\n".join(body_lines)
-
-        else:
-            # No leading '---', so assume the entire content is the main body
-            main_body_content_str = mdc_content
-
-    # Construct the output in Windsurf rules format
-    output_lines: List[str] = []
-    output_lines.append("---")
-    output_lines.append("trigger: always_on")
-    
-    if extracted_description:
-        output_lines.append(f"description: {extracted_description}")
-    else:
-        output_lines.append("description: ")
-    
-    output_lines.append("globs: **/*")
-    output_lines.append("---")
-    output_lines.append("") # Blank line after frontmatter block
-    
-    # Append the main body content, stripping only leading/trailing whitespace from the whole block
-    output_lines.append(main_body_content_str.strip())
-            
-    return "\n".join(output_lines)
+    metadata, body = parse_frontmatter(mdc_content)
+    frontmatter = {
+        "trigger": "always_on",
+        "description": metadata.get("description", ""),
+        "globs": "**/*",
+    }
+    return _instruction_document(frontmatter, body)
 
 
-def save_windsurf_instructions(instructions_content: str, output_path: str) -> None:
-    """
-    Save Windsurf instructions to a file.
-    
-    Args:
-        instructions_content: Content for the instructions file
-        output_path: Path to save the instructions file
-    """
-    # Create parent directories if they don't exist
-    os.makedirs(os.path.dirname(output_path), exist_ok=True)
-    
-    with open(output_path, 'w', encoding='utf-8') as f:
-        f.write(instructions_content)
 
 
 def convert_to_cline_instructions(mdc_content: str) -> str:
     """
     Convert MDC content to Cline rules format.
-    Cline rules are plain markdown files without frontmatter, similar to Roo Code format.
-    
+    Cline rules are plain markdown files without frontmatter, identical to the
+    Roo Code format, so they share one implementation (see _plain_markdown_instructions).
+
     Args:
         mdc_content: Content from the MDC file
-        
+
     Returns:
         Content formatted for Cline rules files
     """
-    extracted_description: Optional[str] = None
-    main_body_content_str: str = ""
-
-    try:
-        # Attempt to parse as JSON first
-        data = json.loads(mdc_content)
-        extracted_description = data.get("description")
-        main_body_content_str = data.get("content", "")
-    except json.JSONDecodeError:
-        # JSON parsing failed, attempt to parse as YAML-like with frontmatter
-        lines = mdc_content.splitlines()
-        
-        if lines and lines[0] == "---":
-            frontmatter_lines: List[str] = []
-            body_lines: List[str] = []
-            in_frontmatter = True
-            
-            # Start scanning from the line *after* the first '---'
-            for i in range(1, len(lines)):
-                if in_frontmatter and lines[i] == "---":
-                    in_frontmatter = False # Closing '---' found
-                    continue # Don't add this '---' to body or frontmatter
-                
-                if in_frontmatter:
-                    frontmatter_lines.append(lines[i])
-                else:
-                    body_lines.append(lines[i])
-            
-            if in_frontmatter: 
-                # Closing '---' was not found, but we started with '---'.
-                # This is malformed. Treat everything after the first '---' as body for robustness.
-                main_body_content_str = "\n".join(frontmatter_lines)
-            else:
-                 # Properly closed frontmatter was found, parse it
-                for fm_line in frontmatter_lines:
-                    if ":" in fm_line:
-                        key, val = fm_line.split(":", 1)
-                        key = key.strip()
-                        val = val.strip() # Raw value
-                        if key == "description":
-                            # Basic unquoting for description
-                            if (val.startswith("'") and val.endswith("'")) or \
-                               (val.startswith('"') and val.endswith('"')):
-                                extracted_description = val[1:-1]
-                            else:
-                                extracted_description = val
-                main_body_content_str = "\n".join(body_lines)
-
-        else:
-            # No leading '---', so assume the entire content is the main body
-            main_body_content_str = mdc_content
-
-    # Construct the output for Cline format (plain text/markdown like Roo Code)
-    output_parts: List[str] = []
-    
-    # Add description as a header if available
-    if extracted_description:
-        output_parts.append(f"# {extracted_description}")
-        output_parts.append("")  # Add blank line after header
-    
-    # Add the main body content
-    output_parts.append(main_body_content_str.strip())
-    
-    return "\n".join(output_parts)
+    return convert_to_roo_instructions(mdc_content)
 
 
-def save_cline_instructions(instructions_content: str, output_path: str) -> None:
-    """
-    Save Cline instructions to a file.
-    
-    Args:
-        instructions_content: Content for the instructions file
-        output_path: Path to save the instructions file
-    """
-    # Create parent directories if they don't exist
-    os.makedirs(os.path.dirname(output_path), exist_ok=True)
-    
-    with open(output_path, 'w', encoding='utf-8') as f:
-        f.write(instructions_content)
 
 
 def convert_to_roo_instructions(mdc_content: str) -> str:
     """
     Convert MDC content to Roo Code instructions format.
     Roo Code instructions are plain text/markdown files without frontmatter.
-    
+    This is the canonical plain-markdown implementation shared by Cline,
+    Kilo Code, Gemini CLI, Antigravity, Qwen Code, Claude Code, Codex,
+    ZCode, and every other body-only target.
+
     Args:
         mdc_content: Content from the MDC file
-        
+
     Returns:
         Content formatted for Roo Code instruction files
     """
-    extracted_description: Optional[str] = None
-    main_body_content_str: str = ""
-
-    try:
-        # Attempt to parse as JSON first
-        data = json.loads(mdc_content)
-        extracted_description = data.get("description")
-        main_body_content_str = data.get("content", "")
-    except json.JSONDecodeError:
-        # JSON parsing failed, attempt to parse as YAML-like with frontmatter
-        lines = mdc_content.splitlines()
-        
-        if lines and lines[0] == "---":
-            frontmatter_lines: List[str] = []
-            body_lines: List[str] = []
-            in_frontmatter = True
-            
-            # Start scanning from the line *after* the first '---'
-            for i in range(1, len(lines)):
-                if in_frontmatter and lines[i] == "---":
-                    in_frontmatter = False # Closing '---' found
-                    continue # Don't add this '---' to body or frontmatter
-                
-                if in_frontmatter:
-                    frontmatter_lines.append(lines[i])
-                else:
-                    body_lines.append(lines[i])
-            
-            if in_frontmatter: 
-                # Closing '---' was not found, but we started with '---'.
-                # This is malformed. Treat everything after the first '---' as body for robustness.
-                main_body_content_str = "\n".join(frontmatter_lines)
-            else:
-                 # Properly closed frontmatter was found, parse it
-                for fm_line in frontmatter_lines:
-                    if ":" in fm_line:
-                        key, val = fm_line.split(":", 1)
-                        key = key.strip()
-                        val = val.strip() # Raw value
-                        if key == "description":
-                            # Basic unquoting for description
-                            if (val.startswith("'") and val.endswith("'")) or \
-                               (val.startswith('"') and val.endswith('"')):
-                                extracted_description = val[1:-1]
-                            else:
-                                extracted_description = val
-                main_body_content_str = "\n".join(body_lines)
-
-        else:
-            # No leading '---', so assume the entire content is the main body
-            main_body_content_str = mdc_content
-
-    # Construct the output for Roo Code format (plain text/markdown)
-    output_parts: List[str] = []
-    
-    # Add description as a header if available
-    if extracted_description:
-        output_parts.append(f"# {extracted_description}")
-        output_parts.append("")  # Add blank line after header
-    
-    # Add the main body content
-    output_parts.append(main_body_content_str.strip())
-    
-    return "\n".join(output_parts)
+    return _plain_markdown_instructions(mdc_content)
 
 
-def save_roo_instructions(instructions_content: str, output_path: str) -> None:
-    """
-    Save Roo Code instructions to a file.
-    
-    Args:
-        instructions_content: Content for the instructions file
-        output_path: Path to save the instructions file
-    """
-    # Create parent directories if they don't exist
-    os.makedirs(os.path.dirname(output_path), exist_ok=True)
-    
-    with open(output_path, 'w', encoding='utf-8') as f:
-        f.write(instructions_content)
 
 
 def convert_to_gemini_cli_instructions(mdc_content: str) -> str:
@@ -758,24 +571,12 @@ def convert_to_antigravity_instructions(mdc_content: str) -> str:
     return convert_to_roo_instructions(mdc_content)
 
 
-def save_antigravity_instructions(instructions_content: str, output_path: str) -> None:
-    """
-    Save Google Antigravity instructions to a file.
-
-    Args:
-        instructions_content: Content for the instructions file
-        output_path: Path to save the instructions file
-    """
-    # Create parent directories if they don't exist
-    os.makedirs(os.path.dirname(output_path), exist_ok=True)
-
-    with open(output_path, 'w', encoding='utf-8') as f:
-        f.write(instructions_content)
 
 def convert_to_kilo_code_instructions(mdc_content: str) -> str:
     """
     Convert MDC content to Kilo Code instructions format.
-    Kilo Code instructions are plain markdown files without frontmatter, similar to Roo Code format.
+    Kilo Code instructions are plain markdown files without frontmatter, identical
+    to the Roo Code format, so they share one implementation.
 
     Args:
         mdc_content: Content from the MDC file
@@ -783,100 +584,11 @@ def convert_to_kilo_code_instructions(mdc_content: str) -> str:
     Returns:
         Content formatted for Kilo Code instruction files
     """
-    extracted_description: Optional[str] = None
-    main_body_content_str: str = ""
-
-    try:
-        # Attempt to parse as JSON first
-        data = json.loads(mdc_content)
-        extracted_description = data.get("description")
-        main_body_content_str = data.get("content", "")
-    except json.JSONDecodeError:
-        # JSON parsing failed, attempt to parse as YAML-like with frontmatter
-        lines = mdc_content.splitlines()
-
-        if lines and lines[0] == "---":
-            frontmatter_lines: List[str] = []
-            body_lines: List[str] = []
-            in_frontmatter = True
-
-            # Start scanning from the line *after* the first '---'
-            for i in range(1, len(lines)):
-                if in_frontmatter and lines[i] == "---":
-                    in_frontmatter = False # Closing '---' found
-                    continue # Don't add this '---' to body or frontmatter
-
-                if in_frontmatter:
-                    frontmatter_lines.append(lines[i])
-                else:
-                    body_lines.append(lines[i])
-
-            if in_frontmatter:
-                # Closing '---' was not found, but we started with '---'.
-                # This is malformed. Treat everything after the first '---' as body for robustness.
-                main_body_content_str = "\n".join(frontmatter_lines)
-            else:
-                  # Properly closed frontmatter was found, parse it
-                for fm_line in frontmatter_lines:
-                    if ":" in fm_line:
-                        key, val = fm_line.split(":", 1)
-                        key = key.strip()
-                        val = val.strip() # Raw value
-                        if key == "description":
-                            # Basic unquoting for description
-                            if (val.startswith("'") and val.endswith("'")) or \
-                               (val.startswith('"') and val.endswith('"')):
-                                extracted_description = val[1:-1]
-                            else:
-                                extracted_description = val
-                main_body_content_str = "\n".join(body_lines)
-
-        else:
-            # No leading '---', so assume the entire content is the main body
-            main_body_content_str = mdc_content
-
-    # Construct the output for Kilo Code format (plain text/markdown)
-    output_parts: List[str] = []
-
-    # Add description as a header if available
-    if extracted_description:
-        output_parts.append(f"# {extracted_description}")
-        output_parts.append("")  # Add blank line after header
-
-    # Add the main body content
-    output_parts.append(main_body_content_str.strip())
-
-    return "\n".join(output_parts)
+    return convert_to_roo_instructions(mdc_content)
 
 
-def save_gemini_cli_instructions(instructions_content: str, output_path: str) -> None:
-    """
-    Save Gemini CLI instructions to a file.
-
-    Args:
-        instructions_content: Content for the instructions file
-        output_path: Path to save the instructions file
-    """
-    # Create parent directories if they don't exist
-    os.makedirs(os.path.dirname(output_path), exist_ok=True)
-
-    with open(output_path, 'w', encoding='utf-8') as f:
-        f.write(instructions_content)
 
 
-def save_kilo_code_instructions(instructions_content: str, output_path: str) -> None:
-    """
-    Save Kilo Code instructions to a file.
-
-    Args:
-        instructions_content: Content for the instructions file
-        output_path: Path to save the instructions file
-    """
-    # Create parent directories if they don't exist
-    os.makedirs(os.path.dirname(output_path), exist_ok=True)
-
-    with open(output_path, 'w', encoding='utf-8') as f:
-        f.write(instructions_content)
 
 
 def write_kilo_json(base_output_dir: str, rule_files: List[str]) -> str:
@@ -930,18 +642,6 @@ def convert_to_qwen_code_instructions(mdc_content: str) -> str:
     return convert_to_roo_instructions(mdc_content)
 
 
-def save_qwen_code_instructions(instructions_content: str, output_path: str) -> None:
-    """
-    Save Qwen Code instructions to a file.
-
-    Args:
-        instructions_content: Content for the instructions file
-        output_path: Path to save the instructions file
-    """
-    os.makedirs(os.path.dirname(output_path), exist_ok=True)
-
-    with open(output_path, 'w', encoding='utf-8') as f:
-        f.write(instructions_content)
 
 
 def convert_to_claude_code_instructions(mdc_content: str) -> str:
@@ -962,18 +662,6 @@ def convert_to_claude_code_instructions(mdc_content: str) -> str:
     return convert_to_roo_instructions(mdc_content)
 
 
-def save_claude_code_instructions(instructions_content: str, output_path: str) -> None:
-    """
-    Save Claude Code instructions to a file.
-
-    Args:
-        instructions_content: Content for the instructions file
-        output_path: Path to save the instructions file
-    """
-    os.makedirs(os.path.dirname(output_path), exist_ok=True)
-
-    with open(output_path, 'w', encoding='utf-8') as f:
-        f.write(instructions_content)
 
 
 def convert_to_codex_instructions(mdc_content: str) -> str:
@@ -993,18 +681,6 @@ def convert_to_codex_instructions(mdc_content: str) -> str:
     return convert_to_roo_instructions(mdc_content)
 
 
-def save_codex_instructions(instructions_content: str, output_path: str) -> None:
-    """
-    Save OpenAI Codex instructions to a file.
-
-    Args:
-        instructions_content: Content for the instructions file
-        output_path: Path to save the instructions file
-    """
-    os.makedirs(os.path.dirname(output_path), exist_ok=True)
-
-    with open(output_path, 'w', encoding='utf-8') as f:
-        f.write(instructions_content)
 
 
 def convert_to_zcode_instructions(mdc_content: str) -> str:
@@ -1026,18 +702,6 @@ def convert_to_zcode_instructions(mdc_content: str) -> str:
     return convert_to_roo_instructions(mdc_content)
 
 
-def save_zcode_instructions(instructions_content: str, output_path: str) -> None:
-    """
-    Save ZCode instructions to a file.
-
-    Args:
-        instructions_content: Content for the instructions file
-        output_path: Path to save the instructions file
-    """
-    os.makedirs(os.path.dirname(output_path), exist_ok=True)
-
-    with open(output_path, 'w', encoding='utf-8') as f:
-        f.write(instructions_content)
 
 
 def build_codex_rules_scaffold() -> str:
@@ -1068,9 +732,9 @@ def build_codex_rules_scaffold() -> str:
         "\n"
         "# Example: allow read-only git commands outside the sandbox.\n"
         "# prefix_rule(\n"
-        "#     name = \"git_read\",\n"
-        "#     lock = \"allow\",\n"
         "#     pattern = [\"git status\", \"git log\"],\n"
+        "#     decision = \"allow\",\n"
+        "#     justification = \"Read-only git inspection commands\",\n"
         "# )\n"
     )
 
@@ -1097,7 +761,205 @@ def write_codex_rules(base_output_dir: str) -> str:
     return codex_rules_path
 
 
-def convert_file(input_path_str: str, output_dir_str: Optional[str] = None) -> Tuple[str, str, str, str, str, str, str, str, str, str, str, str]:
+def _save_text_file(content: str, output_path: str) -> None:
+    """Create parent directories and write text content (UTF-8)."""
+    os.makedirs(os.path.dirname(output_path), exist_ok=True)
+    with open(output_path, 'w', encoding='utf-8') as f:
+        f.write(content)
+
+
+def convert_to_cursor_instructions(mdc_content: str) -> str:
+    """
+    Convert MDC content to Cursor rules format.
+    The source .mdc document already IS the Cursor rules format
+    (.cursor/rules/*.mdc with description/globs/alwaysApply frontmatter), so
+    the Cursor target passes the source through unchanged, making the
+    conversion a round trip to the canonical form.
+
+    See: https://cursor.com/docs/context/rules
+
+    Args:
+        mdc_content: Content from the MDC file
+
+    Returns:
+        The unchanged MDC source content
+    """
+    return mdc_content
+
+
+def convert_to_kiro_instructions(mdc_content: str) -> str:
+    """
+    Convert MDC content to Kiro steering format.
+    Kiro steering files live in .kiro/steering/*.md as plain markdown; files
+    without an 'inclusion' frontmatter field are always included in context.
+
+    See: https://kiro.dev/docs/steering
+
+    Args:
+        mdc_content: Content from the MDC file
+
+    Returns:
+        Content formatted for Kiro steering files
+    """
+    return convert_to_roo_instructions(mdc_content)
+
+
+def convert_to_qoder_instructions(mdc_content: str) -> str:
+    """
+    Convert MDC content to Qoder rules format.
+    Qoder rules live in .qoder/rules/*.md as plain markdown files.
+
+    See: https://docs.qoder.com/rules
+
+    Args:
+        mdc_content: Content from the MDC file
+
+    Returns:
+        Content formatted for Qoder rules files
+    """
+    return convert_to_roo_instructions(mdc_content)
+
+
+def convert_to_augment_code_instructions(mdc_content: str) -> str:
+    """
+    Convert MDC content to Augment Code rules format.
+    Augment Code (VS Code extension) project rules live in .augment/rules/*.md
+    as plain markdown files.
+
+    See: https://docs.augmentcode.com/setup/projects/memories
+
+    Args:
+        mdc_content: Content from the MDC file
+
+    Returns:
+        Content formatted for Augment Code rules files
+    """
+    return convert_to_roo_instructions(mdc_content)
+
+
+def convert_to_zed_instructions(mdc_content: str) -> str:
+    """
+    Convert MDC content to Zed rules format.
+    Zed reads a single .rules file at the project root (plain markdown,
+    no frontmatter); all rules are concatenated into it.
+
+    See: https://zed.dev/docs/ai/rules
+
+    Args:
+        mdc_content: Content from the MDC file
+
+    Returns:
+        Content formatted for the Zed .rules file
+    """
+    return convert_to_roo_instructions(mdc_content)
+
+
+def convert_to_junie_instructions(mdc_content: str) -> str:
+    """
+    Convert MDC content to JetBrains Junie guidelines format.
+    Junie reads .junie/AGENTS.md at the project root (plain standard markdown,
+    no frontmatter) with the highest discovery precedence; all rules are
+    concatenated into it.
+
+    See: https://junie.jetbrains.com/docs/guidelines-and-memory.html
+
+    Args:
+        mdc_content: Content from the MDC file
+
+    Returns:
+        Content formatted for the Junie guidelines file
+    """
+    return convert_to_roo_instructions(mdc_content)
+
+
+def convert_to_trae_instructions(mdc_content: str) -> str:
+    """
+    Convert MDC content to TRAE rules format.
+    TRAE reads hierarchical rule files from the .trae/rules/ directory as
+    plain markdown without frontmatter; each rule is its own file.
+
+    See: https://docs.trae.ai/ide/rules
+
+    Args:
+        mdc_content: Content from the MDC file
+
+    Returns:
+        Content formatted for TRAE rule files
+    """
+    return convert_to_roo_instructions(mdc_content)
+
+
+def convert_to_codebuddy_instructions(mdc_content: str) -> str:
+    """
+    Convert MDC content to CodeBuddy rules format.
+    CodeBuddy (Tencent) reads CODEBUDDY.md at the project root — plain
+    markdown with no frontmatter, loaded in full by both CodeBuddy IDE and
+    the CodeBuddy Code CLI; all rules are concatenated into it.
+
+    See: https://www.codebuddy.ai/docs/ide/User-guide/Rules
+
+    Args:
+        mdc_content: Content from the MDC file
+
+    Returns:
+        Content formatted for the CODEBUDDY.md file
+    """
+    return convert_to_roo_instructions(mdc_content)
+
+
+# Per-rule file targets: (result key, directory components under the output
+# root, filename suffix, content converter, flat). convert_directory inserts
+# the source's relative subdirectory after the directory components unless
+# 'flat' is set (some tools only discover files directly inside their rules
+# directory); convert_file always uses an empty subdirectory.
+_PER_RULE_TARGETS: Tuple[Tuple[str, Tuple[str, ...], str, Callable[[str], str], bool], ...] = (
+    ("vscode", (".github", "instructions"), ".instructions.md", convert_to_vscode_instructions, False),
+    ("cursor", (".cursor", "rules"), ".mdc", convert_to_cursor_instructions, False),
+    ("roo", (".roo", "rules"), ".md", convert_to_roo_instructions, False),
+    ("devin", (".devin", "rules"), ".md", convert_to_devin_instructions, False),
+    ("cline", (".clinerules",), ".md", convert_to_cline_instructions, False),
+    ("gemini_cli", (".gemini",), ".md", convert_to_gemini_cli_instructions, False),
+    ("kilo_code_legacy", (".kilocode", "rules"), ".md", convert_to_kilo_code_instructions, True),
+    ("kilo_code", (".kilo", "rules"), ".md", convert_to_kilo_code_instructions, True),
+    ("antigravity", (".agent", "rules"), ".md", convert_to_antigravity_instructions, False),
+    ("qwen_code", (".qwen",), ".md", convert_to_qwen_code_instructions, False),
+    ("claude_code", (".claude", "rules"), ".md", convert_to_claude_code_instructions, False),
+    ("kiro", (".kiro", "steering"), ".md", convert_to_kiro_instructions, False),
+    ("qoder", (".qoder", "rules"), ".md", convert_to_qoder_instructions, False),
+    ("trae", (".trae", "rules"), ".md", convert_to_trae_instructions, False),
+    ("augment_code", (".augment", "rules"), ".md", convert_to_augment_code_instructions, True),
+)
+
+# Master-file targets: one master markdown file imports the individual rule
+# files via the '@<relative-path>' syntax.
+# (per-rule dir parts, master file parts, import base dir parts, master title)
+_MASTER_IMPORT_TARGETS: Dict[str, Tuple[Tuple[str, ...], Tuple[str, ...], Tuple[str, ...], str]] = {
+    "gemini_cli": ((".gemini",), (".gemini", "GEMINI.md"), (".gemini",), "# Gemini CLI Rules"),
+    "qwen_code": ((".qwen",), (".qwen", "QWEN.md"), (".qwen",), "# Qwen Code Rules"),
+    "claude_code": ((".claude", "rules"), (".claude", "CLAUDE.md"), (".claude",), "# Claude Code Rules"),
+}
+
+# Bundle targets: every rule's body is concatenated into one file.
+# (file path parts, content converter)
+_BUNDLE_TARGETS: Dict[str, Tuple[Tuple[str, ...], Callable[[str], str]]] = {
+    "codex": (("AGENTS.md",), convert_to_codex_instructions),
+    "zed": ((".rules",), convert_to_zed_instructions),
+    "junie": ((".junie", "AGENTS.md"), convert_to_junie_instructions),
+    "codebuddy": (("CODEBUDDY.md",), convert_to_codebuddy_instructions),
+}
+
+# Targets that alias another target's output rather than writing a duplicate:
+# - zcode shares the identical AGENTS.md written for codex (plain markdown,
+#   no frontmatter; both tools discover AGENTS.md by the same directory walk).
+# - visualstudio reads the same .github/instructions/*.instructions.md files
+#   with 'applyTo' frontmatter that the vscode target emits.
+_ALIASES: Dict[str, str] = {
+    "zcode": "codex",
+    "visualstudio": "vscode",
+}
+
+
+def convert_file(input_path_str: str, output_dir_str: Optional[str] = None) -> Dict[str, str]:
     """
     Convert a single template file to all target formats.
 
@@ -1106,9 +968,10 @@ def convert_file(input_path_str: str, output_dir_str: Optional[str] = None) -> T
         output_dir_str: Directory to save the output files (optional)
 
     Returns:
-        Tuple of (VS Code, Roo Code, Windsurf, Cline, Gemini CLI, Kilo Code,
-        Antigravity, Qwen Code, Claude Code, Codex AGENTS.md, ZCode, Codex .rules
-        file paths). ZCode shares AGENTS.md with Codex.
+        Dict mapping each target name to its primary output path. Alias
+        targets (zcode, visualstudio) point at the files of the target they
+        share. Also includes 'codex_rules' (the .codex/rules/default.rules
+        scaffold) and 'kilo_jsonc'.
     """
     input_path_abs = os.path.abspath(input_path_str)
     input_file_name = os.path.basename(input_path_abs)
@@ -1116,127 +979,57 @@ def convert_file(input_path_str: str, output_dir_str: Optional[str] = None) -> T
 
     try:
         mdc_content = parse_mdc_file(input_path_abs)
-        vscode_instructions_content = convert_to_vscode_instructions(mdc_content)
-        roo_instructions_content = convert_to_roo_instructions(mdc_content)
-        windsurf_instructions_content = convert_to_windsurf_instructions(mdc_content)
-        cline_instructions_content = convert_to_cline_instructions(mdc_content)
-        gemini_cli_instructions_content = convert_to_gemini_cli_instructions(mdc_content)
-        kilo_code_instructions_content = convert_to_kilo_code_instructions(mdc_content)
-        antigravity_instructions_content = convert_to_antigravity_instructions(mdc_content)
-        qwen_code_instructions_content = convert_to_qwen_code_instructions(mdc_content)
-        claude_code_instructions_content = convert_to_claude_code_instructions(mdc_content)
-        codex_instructions_content = convert_to_codex_instructions(mdc_content)
-        
+
         # Determine base output directory
         if output_dir_str:
             base_for_output = os.path.abspath(output_dir_str)
         else:
             base_for_output = input_file_dir
-        
-        # VS Code output structure: base_for_output/.github/instructions/original_filename.instructions.md
-        github_instructions_dir = os.path.join(base_for_output, ".github", "instructions")
+
         input_file_base = normalize_file_base_name(os.path.splitext(input_file_name)[0])
-        vscode_output_filename = input_file_base + ".instructions.md"
-        vscode_output_path = os.path.join(github_instructions_dir, vscode_output_filename)
-        save_vscode_instructions(vscode_instructions_content, vscode_output_path)
-        
-        # Roo Code output structure: base_for_output/.roo/rules/original_filename.md
-        roo_rules_dir = os.path.join(base_for_output, ".roo", "rules")
-        roo_output_filename = input_file_base + ".md"
-        roo_output_path = os.path.join(roo_rules_dir, roo_output_filename)
-        save_roo_instructions(roo_instructions_content, roo_output_path)
-        
-        # Windsurf output structure: base_for_output/.windsurf/rules/original_filename.md
-        windsurf_rules_dir = os.path.join(base_for_output, ".windsurf", "rules")
-        windsurf_output_filename = input_file_base + ".md"
-        windsurf_output_path = os.path.join(windsurf_rules_dir, windsurf_output_filename)
-        save_windsurf_instructions(windsurf_instructions_content, windsurf_output_path)
-        
-        # Cline output structure: base_for_output/.clinerules/original_filename.md
-        cline_rules_dir = os.path.join(base_for_output, ".clinerules")
-        cline_output_filename = input_file_base + ".md"
-        cline_output_path = os.path.join(cline_rules_dir, cline_output_filename)
-        save_cline_instructions(cline_instructions_content, cline_output_path)
 
-        # Gemini CLI output structure
-        gemini_rules_dir = os.path.join(base_for_output, ".gemini")
-        gemini_master_file_path = os.path.join(gemini_rules_dir, "GEMINI.md")
-        gemini_cli_output_filename = input_file_base + ".md"
-        gemini_cli_output_path = os.path.join(gemini_rules_dir, gemini_cli_output_filename)
-        save_gemini_cli_instructions(gemini_cli_instructions_content, gemini_cli_output_path)
+        outputs: Dict[str, str] = {}
+        master_imports: Dict[str, List[str]] = {key: [] for key in _MASTER_IMPORT_TARGETS}
 
-        relative_path_for_import = os.path.relpath(gemini_cli_output_path, gemini_rules_dir)
-        with open(gemini_master_file_path, 'w', encoding='utf-8') as f:
-            f.write(f"# Gemini CLI Rules\n\n@{relative_path_for_import}\n")
+        for key, dir_parts, suffix, converter, _flat in _PER_RULE_TARGETS:
+            output_path = os.path.join(base_for_output, *dir_parts, input_file_base + suffix)
+            _save_text_file(converter(mdc_content), output_path)
+            outputs[key] = output_path
 
-        # Kilo Code legacy output structure: base_for_output/.kilocode/rules/original_filename.md
-        kilo_code_rules_dir = os.path.join(base_for_output, ".kilocode", "rules")
-        kilo_code_output_filename = input_file_base + ".md"
-        kilo_code_output_path = os.path.join(kilo_code_rules_dir, kilo_code_output_filename)
-        save_kilo_code_instructions(kilo_code_instructions_content, kilo_code_output_path)
+            if key in _MASTER_IMPORT_TARGETS:
+                _, _, import_base_parts, _ = _MASTER_IMPORT_TARGETS[key]
+                import_base = os.path.join(base_for_output, *import_base_parts)
+                master_imports[key].append(os.path.relpath(output_path, import_base))
 
-        # Kilo Code new standard output: base_for_output/.kilo/rules/original_filename.md
-        kilo_new_rules_dir = os.path.join(base_for_output, ".kilo", "rules")
-        kilo_new_output_filename = input_file_base + ".md"
-        kilo_new_output_path = os.path.join(kilo_new_rules_dir, kilo_new_output_filename)
-        save_kilo_code_instructions(kilo_code_instructions_content, kilo_new_output_path)
+        # Gemini CLI / Qwen Code / Claude Code master files (@imports)
+        for key, imports in master_imports.items():
+            _, master_parts, _, title = _MASTER_IMPORT_TARGETS[key]
+            master_path = os.path.join(base_for_output, *master_parts)
+            lines = [f"{title}\n\n"]
+            lines.extend(f"@{rel}\n" for rel in imports)
+            _save_text_file("".join(lines), master_path)
+            outputs[key] = master_path
 
-        # Google Antigravity output structure: base_for_output/.agent/rules/original_filename.md
-        antigravity_rules_dir = os.path.join(base_for_output, ".agent", "rules")
-        antigravity_output_filename = input_file_base + ".md"
-        antigravity_output_path = os.path.join(antigravity_rules_dir, antigravity_output_filename)
-        save_antigravity_instructions(antigravity_instructions_content, antigravity_output_path)
+        # Bundle files (single concatenated file per target: Codex AGENTS.md,
+        # Zed .rules, Junie guidelines, TRAE project rules)
+        for key, (file_parts, converter) in _BUNDLE_TARGETS.items():
+            bundle_path = os.path.join(base_for_output, *file_parts)
+            _save_text_file(converter(mdc_content), bundle_path)
+            outputs[key] = bundle_path
 
-        # Qwen Code output structure: base_for_output/.qwen/ with QWEN.md master file and individual rule files
-        # See: https://qwenlm.github.io/qwen-code-docs/en/users/configuration/settings/
-        qwen_rules_dir = os.path.join(base_for_output, ".qwen")
-        qwen_master_file_path = os.path.join(qwen_rules_dir, "QWEN.md")
-        qwen_code_output_filename = input_file_base + ".md"
-        qwen_code_output_path = os.path.join(qwen_rules_dir, qwen_code_output_filename)
-        save_qwen_code_instructions(qwen_code_instructions_content, qwen_code_output_path)
+        # ZCode shares the identical AGENTS.md written for Codex above
+        outputs["zcode"] = outputs["codex"]
+        outputs["visualstudio"] = outputs["vscode"]
 
-        relative_path_for_qwen_import = os.path.relpath(qwen_code_output_path, qwen_rules_dir)
-        with open(qwen_master_file_path, 'w', encoding='utf-8') as f:
-            f.write(f"# Qwen Code Rules\n\n@{relative_path_for_qwen_import}\n")
-
-        # Claude Code output structure: base_for_output/.claude/rules/original_filename.md
-        # with .claude/CLAUDE.md master file importing rules via @rules/filename.md
-        # See: https://code.claude.com/docs/en/memory
-        claude_rules_dir = os.path.join(base_for_output, ".claude", "rules")
-        claude_master_file_path = os.path.join(base_for_output, ".claude", "CLAUDE.md")
-        claude_code_output_filename = input_file_base + ".md"
-        claude_code_output_path = os.path.join(claude_rules_dir, claude_code_output_filename)
-        save_claude_code_instructions(claude_code_instructions_content, claude_code_output_path)
-
-        relative_path_for_claude_import = os.path.relpath(claude_code_output_path, os.path.join(base_for_output, ".claude"))
-        os.makedirs(os.path.dirname(claude_master_file_path), exist_ok=True)
-        with open(claude_master_file_path, 'w', encoding='utf-8') as f:
-            f.write(f"# Claude Code Rules\n\n@{relative_path_for_claude_import}\n")
-
-        # OpenAI Codex output structure: base_for_output/AGENTS.md (single file at project root)
-        # See: https://developers.openai.com/codex/guides/agents-md
-        codex_output_path = os.path.join(base_for_output, "AGENTS.md")
-        save_codex_instructions(codex_instructions_content, codex_output_path)
-
-        # ZCode output structure: base_for_output/AGENTS.md (single file at project root).
-        # ZCode and Codex share an identical AGENTS.md (plain markdown, no frontmatter),
-        # so they reference the same file rather than writing a duplicate.
-        # See: https://zcode.z.ai/en/docs/agents
-        zcode_output_path = codex_output_path
-
-        # Codex .rules scaffold (bundle-level, once per output dir): .codex/rules/default.rules.
+        # Codex .rules scaffold (bundle-level): .codex/rules/default.rules.
         # Distinct from AGENTS.md: .rules is Starlark command-policy, scaffolded for hand curation.
         # See: https://learn.chatgpt.com/docs/agent-configuration/rules
-        codex_rules_output_path = write_codex_rules(base_for_output)
+        outputs["codex_rules"] = write_codex_rules(base_for_output)
 
-        # Write kilo.jsonc with instructions referencing .kilo/rules/ directory
-        kilo_rule_files_convert_file = [kilo_new_output_path]
-        write_kilo_json(base_for_output, kilo_rule_files_convert_file)
+        # Write kilo.jsonc with instructions referencing the .kilo/rules/ directory
+        outputs["kilo_jsonc"] = write_kilo_json(base_for_output, [outputs["kilo_code"]])
 
-        return (vscode_output_path, roo_output_path, windsurf_output_path,
-                cline_output_path, gemini_master_file_path, kilo_code_output_path,
-                antigravity_output_path, qwen_master_file_path, claude_master_file_path,
-                codex_output_path, zcode_output_path, codex_rules_output_path)
+        return outputs
     except Exception as e:
         print(f"Error converting {input_path_abs}: {str(e)}")
         raise
@@ -1269,12 +1062,13 @@ def copy_file(input_path: str, output_dir: str, output_name: Optional[str] = Non
     return output_path
 
 
-def convert_directory(input_dir_str: str, output_dir_str: Optional[str] = None) -> Tuple[List[str], List[str], List[str], List[str], List[str], List[str], List[str], List[str], List[str], List[str], List[str], List[str], List[str]]:
+def convert_directory(input_dir_str: str, output_dir_str: Optional[str] = None) -> Dict[str, List[str]]:
     """
     Convert all template files in a directory and its subdirectories.
     Input directory should contain processed template files (from Stage 1).
-    Converts files to all target formats (VS Code, Roo Code, Windsurf, Cline, Gemini,
-    Kilo Code, Antigravity, Qwen Code, Claude Code, Codex, ZCode).
+    Converts files to all target formats (VS Code, Cursor, Devin, Roo Code,
+    Cline, Gemini, Kilo Code, Antigravity, Qwen Code, Claude Code, Codex,
+    ZCode, Kiro, Zed, Junie, TRAE, Qoder, Augment Code).
     Also copies non-template files to the output directory.
 
     Args:
@@ -1282,55 +1076,31 @@ def convert_directory(input_dir_str: str, output_dir_str: Optional[str] = None) 
         output_dir_str: Directory to save output files.
 
     Returns:
-        Tuple containing lists of converted file paths for each format and copied files:
-        (vscode, roo, windsurf, cline, gemini_cli, kilo_code, antigravity,
-         qwen_code, claude_code, codex, zcode, codex_rules, copied_files)
+        Dict mapping each target name to its list of output files. Alias
+        targets (zcode, visualstudio) list the files of the target they share.
+        'kilo_code_legacy' holds the legacy .kilocode/rules/ outputs, 'kilo_code'
+        the current .kilo/rules/ outputs (plus kilo.jsonc). Also includes
+        'codex_rules' (the .codex/rules/default.rules scaffold) and 'copied'
+        (non-template pass-through files).
     """
     input_dir_abs = os.path.abspath(input_dir_str)
-    vscode_converted_files = []
-    roo_converted_files = []
-    windsurf_converted_files = []
-    cline_converted_files = []
-    gemini_cli_converted_files = []
-    kilo_code_converted_files = []
-    antigravity_converted_files = []
-    qwen_code_converted_files = []
-    claude_code_converted_files = []
-    codex_converted_files = []
-    zcode_converted_files = []
-    codex_rules_converted_files = []
-    copied_files = []
+
+    results: Dict[str, List[str]] = {key: [] for key, _, _, _, _ in _PER_RULE_TARGETS}
+    results.update({key: [] for key in _BUNDLE_TARGETS})
+    results["codex_rules"] = []
+    results["copied"] = []
+    master_imports: Dict[str, List[str]] = {key: [] for key in _MASTER_IMPORT_TARGETS}
+    bundle_parts: Dict[str, List[str]] = {key: [] for key in _BUNDLE_TARGETS}
 
     if not os.path.isdir(input_dir_abs):
         print(f"Info: Input directory not found at {input_dir_abs}. No files will be converted from this path.")
-        return [], [], [], [], [], [], [], [], [], [], [], [], []
+        return results
 
     # Use provided output directory or the parent of input directory
     if output_dir_str:
         base_for_output = os.path.abspath(output_dir_str)
     else:
         base_for_output = os.path.dirname(input_dir_abs)
-
-    gemini_rules_dir = os.path.join(base_for_output, ".gemini")
-    gemini_master_file_path = os.path.join(gemini_rules_dir, "GEMINI.md")
-    gemini_master_file_content = ["# Gemini CLI Rules\n\n"]
-
-    # Qwen Code: .qwen/ directory with QWEN.md master file and @import syntax
-    # See: https://qwenlm.github.io/qwen-code-docs/en/users/configuration/settings/
-    qwen_rules_dir = os.path.join(base_for_output, ".qwen")
-    qwen_master_file_path = os.path.join(qwen_rules_dir, "QWEN.md")
-    qwen_master_file_content = ["# Qwen Code Rules\n\n"]
-
-    # Claude Code: .claude/ directory with CLAUDE.md master file and .claude/rules/ for rule files
-    # See: https://code.claude.com/docs/en/memory
-    claude_base_dir = os.path.join(base_for_output, ".claude")
-    claude_master_file_path = os.path.join(claude_base_dir, "CLAUDE.md")
-    claude_master_file_content = ["# Claude Code Rules\n\n"]
-
-    # OpenAI Codex: AGENTS.md at project root, all rules concatenated
-    # See: https://developers.openai.com/codex/guides/agents-md
-    codex_output_path = os.path.join(base_for_output, "AGENTS.md")
-    codex_all_content_parts = []
 
     for root, _, files in os.walk(input_dir_abs):
         for file in files:
@@ -1346,105 +1116,24 @@ def convert_directory(input_dir_str: str, output_dir_str: Optional[str] = None) 
             # Process template files (.mdc files)
             if file.endswith(".mdc"):
                 mdc_content = parse_mdc_file(input_file_path)
-                vscode_instructions_content = convert_to_vscode_instructions(mdc_content)
-                roo_instructions_content = convert_to_roo_instructions(mdc_content)
-                windsurf_instructions_content = convert_to_windsurf_instructions(mdc_content)
-                cline_instructions_content = convert_to_cline_instructions(mdc_content)
-                gemini_cli_instructions_content = convert_to_gemini_cli_instructions(mdc_content)
-                kilo_code_instructions_content = convert_to_kilo_code_instructions(mdc_content)
-                antigravity_instructions_content = convert_to_antigravity_instructions(mdc_content)
-                qwen_code_instructions_content = convert_to_qwen_code_instructions(mdc_content)
-                claude_code_instructions_content = convert_to_claude_code_instructions(mdc_content)
-                codex_instructions_content = convert_to_codex_instructions(mdc_content)
+                input_file_base = normalize_file_base_name(os.path.splitext(os.path.basename(input_file_path))[0])
 
-                # Determine output paths maintaining directory structure
-                # VS Code: base_for_output / .github / instructions / rel_path_from_input / filename.instructions.md
-                vscode_output_instructions_subdir = os.path.join(base_for_output, ".github", "instructions", normalized_rel_path_from_input)
-                vscode_output_filename = normalize_file_base_name(os.path.splitext(os.path.basename(input_file_path))[0]) + ".instructions.md"
-                vscode_output_path = os.path.join(vscode_output_instructions_subdir, vscode_output_filename)
-                save_vscode_instructions(vscode_instructions_content, vscode_output_path)
-                vscode_converted_files.append(vscode_output_path)
+                for key, dir_parts, suffix, converter, flat in _PER_RULE_TARGETS:
+                    output_subdir = os.path.join(base_for_output, *dir_parts)
+                    if not flat:
+                        output_subdir = os.path.join(output_subdir, normalized_rel_path_from_input)
+                    output_path = os.path.join(output_subdir, input_file_base + suffix)
+                    _save_text_file(converter(mdc_content), output_path)
+                    results[key].append(output_path)
 
-                # Roo Code: base_for_output / .roo / rules / rel_path_from_input / filename.md
-                roo_output_rules_subdir = os.path.join(base_for_output, ".roo", "rules", normalized_rel_path_from_input)
-                roo_output_filename = normalize_file_base_name(os.path.splitext(os.path.basename(input_file_path))[0]) + ".md"
-                roo_output_path = os.path.join(roo_output_rules_subdir, roo_output_filename)
-                save_roo_instructions(roo_instructions_content, roo_output_path)
-                roo_converted_files.append(roo_output_path)
+                    if key in _MASTER_IMPORT_TARGETS:
+                        _, _, import_base_parts, _ = _MASTER_IMPORT_TARGETS[key]
+                        import_base = os.path.join(base_for_output, *import_base_parts)
+                        master_imports[key].append(os.path.relpath(output_path, import_base))
 
-                # Windsurf: base_for_output / .windsurf / rules / rel_path_from_input / filename.md
-                windsurf_output_rules_subdir = os.path.join(base_for_output, ".windsurf", "rules", normalized_rel_path_from_input)
-                windsurf_output_filename = normalize_file_base_name(os.path.splitext(os.path.basename(input_file_path))[0]) + ".md"
-                windsurf_output_path = os.path.join(windsurf_output_rules_subdir, windsurf_output_filename)
-                save_windsurf_instructions(windsurf_instructions_content, windsurf_output_path)
-                windsurf_converted_files.append(windsurf_output_path)
-
-                # Cline: base_for_output / .clinerules / rel_path_from_input / filename.md
-                cline_output_rules_subdir = os.path.join(base_for_output, ".clinerules", normalized_rel_path_from_input)
-                cline_output_filename = normalize_file_base_name(os.path.splitext(os.path.basename(input_file_path))[0]) + ".md"
-                cline_output_path = os.path.join(cline_output_rules_subdir, cline_output_filename)
-                save_cline_instructions(cline_instructions_content, cline_output_path)
-                cline_converted_files.append(cline_output_path)
-
-                # Gemini CLI: base_for_output / .gemini / rel_path_from_input / filename.md
-                gemini_cli_output_rules_subdir = os.path.join(base_for_output, ".gemini", normalized_rel_path_from_input)
-                gemini_cli_output_filename = normalize_file_base_name(os.path.splitext(os.path.basename(input_file_path))[0]) + ".md"
-                gemini_cli_output_path = os.path.join(gemini_cli_output_rules_subdir, gemini_cli_output_filename)
-                save_gemini_cli_instructions(gemini_cli_instructions_content, gemini_cli_output_path)
-                gemini_cli_converted_files.append(gemini_cli_output_path)
-
-                # Kilo Code: base_for_output / .kilocode / rules / filename.md (legacy)
-                kilo_code_output_rules_subdir = os.path.join(base_for_output, ".kilocode", "rules")
-                kilo_code_output_filename = normalize_file_base_name(os.path.splitext(os.path.basename(input_file_path))[0]) + ".md"
-                kilo_code_output_path = os.path.join(kilo_code_output_rules_subdir, kilo_code_output_filename)
-                save_kilo_code_instructions(kilo_code_instructions_content, kilo_code_output_path)
-                kilo_code_converted_files.append(kilo_code_output_path)
-
-                # Kilo Code: base_for_output / .kilo / rules / filename.md (current standard per docs)
-                kilo_rules_subdir = os.path.join(base_for_output, ".kilo", "rules")
-                kilo_rules_output_filename = normalize_file_base_name(os.path.splitext(os.path.basename(input_file_path))[0]) + ".md"
-                kilo_rules_output_path = os.path.join(kilo_rules_subdir, kilo_rules_output_filename)
-                save_kilo_code_instructions(kilo_code_instructions_content, kilo_rules_output_path)
-                kilo_code_converted_files.append(kilo_rules_output_path)
-
-                # Add import statement to Gemini master file
-                relative_path_for_import = os.path.relpath(gemini_cli_output_path, gemini_rules_dir)
-                gemini_master_file_content.append(f"@{relative_path_for_import}\n")
-
-                # Google Antigravity: base_for_output / .agent / rules / rel_path_from_input / filename.md
-                antigravity_output_rules_subdir = os.path.join(base_for_output, ".agent", "rules", normalized_rel_path_from_input)
-                antigravity_output_filename = normalize_file_base_name(os.path.splitext(os.path.basename(input_file_path))[0]) + ".md"
-                antigravity_output_path = os.path.join(antigravity_output_rules_subdir, antigravity_output_filename)
-                save_antigravity_instructions(antigravity_instructions_content, antigravity_output_path)
-                antigravity_converted_files.append(antigravity_output_path)
-
-                # Qwen Code: base_for_output / .qwen / rel_path_from_input / filename.md
-                qwen_code_output_rules_subdir = os.path.join(base_for_output, ".qwen", normalized_rel_path_from_input)
-                qwen_code_output_filename = normalize_file_base_name(os.path.splitext(os.path.basename(input_file_path))[0]) + ".md"
-                qwen_code_output_path = os.path.join(qwen_code_output_rules_subdir, qwen_code_output_filename)
-                save_qwen_code_instructions(qwen_code_instructions_content, qwen_code_output_path)
-                qwen_code_converted_files.append(qwen_code_output_path)
-
-                # Add import statement to Qwen master file
-                relative_path_for_qwen_import = os.path.relpath(qwen_code_output_path, qwen_rules_dir)
-                qwen_master_file_content.append(f"@{relative_path_for_qwen_import}\n")
-
-                # Claude Code: base_for_output / .claude / rules / rel_path_from_input / filename.md
-                claude_code_output_rules_subdir = os.path.join(base_for_output, ".claude", "rules", normalized_rel_path_from_input)
-                claude_code_output_filename = normalize_file_base_name(os.path.splitext(os.path.basename(input_file_path))[0]) + ".md"
-                claude_code_output_path = os.path.join(claude_code_output_rules_subdir, claude_code_output_filename)
-                save_claude_code_instructions(claude_code_instructions_content, claude_code_output_path)
-                claude_code_converted_files.append(claude_code_output_path)
-
-                # Add import statement to Claude master file
-                relative_path_for_claude_import = os.path.relpath(claude_code_output_path, claude_base_dir)
-                claude_master_file_content.append(f"@{relative_path_for_claude_import}\n")
-
-                # OpenAI Codex: collect content for single AGENTS.md
-                codex_all_content_parts.append(codex_instructions_content)
-
-                # ZCode shares the identical AGENTS.md written for Codex below
-                # (plain markdown, no frontmatter), so no separate content is collected.
+                # Collect bundle content (single concatenated file per target)
+                for key, (_, converter) in _BUNDLE_TARGETS.items():
+                    bundle_parts[key].append(converter(mdc_content))
 
             else:
                 # Copy non-template files maintaining directory structure
@@ -1455,50 +1144,39 @@ def convert_directory(input_dir_str: str, output_dir_str: Optional[str] = None) 
                     file_output_dir_specific,
                     output_name=normalize_file_name(os.path.basename(input_file_path))
                 )
-                copied_files.append(output_path)
+                results["copied"].append(output_path)
 
-    # Write Gemini master file
-    os.makedirs(os.path.dirname(gemini_master_file_path), exist_ok=True)
-    with open(gemini_master_file_path, 'w', encoding='utf-8') as f:
-        f.write("".join(gemini_master_file_content))
-    gemini_cli_converted_files.append(gemini_master_file_path)
+    # Write Gemini CLI / Qwen Code / Claude Code master files (@imports)
+    for key, imports in master_imports.items():
+        _, master_parts, _, title = _MASTER_IMPORT_TARGETS[key]
+        master_path = os.path.join(base_for_output, *master_parts)
+        lines = [f"{title}\n\n"]
+        lines.extend(f"@{rel}\n" for rel in imports)
+        _save_text_file("".join(lines), master_path)
+        results[key].append(master_path)
 
-    # Write Qwen Code master file
-    os.makedirs(os.path.dirname(qwen_master_file_path), exist_ok=True)
-    with open(qwen_master_file_path, 'w', encoding='utf-8') as f:
-        f.write("".join(qwen_master_file_content))
-    qwen_code_converted_files.append(qwen_master_file_path)
-
-    # Write Claude Code master file
-    os.makedirs(os.path.dirname(claude_master_file_path), exist_ok=True)
-    with open(claude_master_file_path, 'w', encoding='utf-8') as f:
-        f.write("".join(claude_master_file_content))
-    claude_code_converted_files.append(claude_master_file_path)
-
-    # Write OpenAI Codex AGENTS.md (all rules concatenated)
-    os.makedirs(os.path.dirname(codex_output_path), exist_ok=True)
-    with open(codex_output_path, 'w', encoding='utf-8') as f:
-        f.write("\n\n".join(codex_all_content_parts))
-    codex_converted_files.append(codex_output_path)
+    # Write bundle files (single concatenated file per target: Codex AGENTS.md,
+    # Zed .rules, Junie guidelines, TRAE project rules)
+    for key, (file_parts, _) in _BUNDLE_TARGETS.items():
+        bundle_path = os.path.join(base_for_output, *file_parts)
+        _save_text_file("\n\n".join(bundle_parts[key]), bundle_path)
+        results[key].append(bundle_path)
 
     # ZCode shares the identical AGENTS.md written for Codex above (plain markdown,
     # no frontmatter), so reference the same path rather than writing a duplicate.
     # See: https://zcode.z.ai/en/docs/agents
-    zcode_converted_files.append(codex_output_path)
+    results["zcode"] = list(results["codex"])
+    # Visual Studio reads the same .github/instructions/*.instructions.md files
+    # (with applyTo frontmatter) that the VS Code target emits.
+    results["visualstudio"] = list(results["vscode"])
 
     # Codex .rules scaffold (bundle-level, once per output dir): .codex/rules/default.rules.
     # Distinct from AGENTS.md: .rules is Starlark command-policy, scaffolded for hand curation.
     # See: https://learn.chatgpt.com/docs/agent-configuration/rules
-    codex_rules_path = write_codex_rules(base_for_output)
-    codex_rules_converted_files.append(codex_rules_path)
+    results["codex_rules"].append(write_codex_rules(base_for_output))
 
     # Write Kilo Code kilo.jsonc with instructions referencing rules directory
-    kilo_rule_files = [f for f in kilo_code_converted_files if "/.kilo/rules/" in f.replace("\\", "/")]
-    if kilo_rule_files:
-        kilo_json_path = write_kilo_json(base_for_output, kilo_rule_files)
-        kilo_code_converted_files.append(kilo_json_path)
+    if results["kilo_code"]:
+        results["kilo_code"].append(write_kilo_json(base_for_output, results["kilo_code"]))
 
-    return (vscode_converted_files, roo_converted_files, windsurf_converted_files,
-            cline_converted_files, gemini_cli_converted_files, kilo_code_converted_files,
-            antigravity_converted_files, qwen_code_converted_files, claude_code_converted_files,
-            codex_converted_files, zcode_converted_files, codex_rules_converted_files, copied_files)
+    return results
