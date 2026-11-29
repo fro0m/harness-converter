@@ -5,6 +5,8 @@
 # Full pipeline: convert -> install -> verify.
 #
 # Usage: install_harness.sh <toolkit_dir> <target_dir> [rules_definitions.json] [--link]
+# Env:   VERIFY_ONLY=1 skips conversion and install and only verifies an
+#        already-installed target (bundle must exist as the comparison source).
 #
 # - Converts <toolkit_dir> via harness-converter into <toolkit_dir>/copy-content-to-prj-directory
 #   (using the given rules_definitions.json, or the toolkit's default).
@@ -20,7 +22,9 @@
 # - Force-replaces the generated harness entries in <target_dir> (these are
 #   generated files, never hand-edited). Merges .github/instructions/ into an
 #   existing .github/ rather than clobbering other .github content.
-# - Verifies every referenced path in the installed AGENTS.md resolves.
+# - Verifies the INSTALLED files in the target (every bundle rule file must
+#   exist there with identical content) and then verifies every referenced
+#   path in the installed rule files resolves against the target.
 #
 # Designed to be non-interactive and idempotent.
 #
@@ -78,6 +82,12 @@ TARGET="$(cd "${positionals[1]}" && pwd)"
 CONFIG="${positionals[2]:-$TOOLKIT/rules_definitions.json}"
 # BUNDLE may be overridden (e.g. web toolkit's per-variant output dirs).
 BUNDLE="${INSTALL_BUNDLE:-$TOOLKIT/copy-content-to-prj-directory}"
+# VERIFY_ONLY=1 skips conversion and install and only runs the dangling-entry,
+# installed-file and reference checks against an already-installed target
+# (auditing an existing install; also how the verification regression tests
+# simulate a tampered target — Trello DLcsp665). The bundle must exist: it is
+# the reference the installed files are compared against.
+VERIFY_ONLY="${VERIFY_ONLY:-0}"
 
 echo "==> Toolkit : $TOOLKIT"
 echo "==> Target  : $TARGET"
@@ -89,9 +99,14 @@ if [ "$LINK_MODE" -eq 1 ]; then
 else
   echo "==> Mode    : copy (default)"
 fi
+if [ "$VERIFY_ONLY" -eq 1 ]; then
+  echo "==> Mode    : verify-only (no conversion, no install)"
+fi
 
 # 1. Convert (skip if INSTALL_BUNDLE preset and bundle already exists — install-only mode)
-if [ -z "${INSTALL_BUNDLE:-}" ]; then
+if [ "$VERIFY_ONLY" -eq 1 ]; then
+  echo "==> Converting... (skipped — verify-only mode)"
+elif [ -z "${INSTALL_BUNDLE:-}" ]; then
   echo "==> Converting..."
   rm -rf "$TOOLKIT/cooked_rules_template" "$BUNDLE"
   if ! conv_out="$("${CONVERTER[@]}" "$TOOLKIT" "$CONFIG" -o "$BUNDLE" 2>&1)"; then
@@ -116,6 +131,10 @@ fi
 #    and delete the bundle's own files. So: unlink .github first, then clean instructions.
 #    NOTE: .github is NOT removed wholesale when real — a project may have real
 #    .github/workflows. Only .github/instructions (the harness output) is removed.
+#    Skipped in verify-only mode: the target under audit must not be touched.
+if [ "$VERIFY_ONLY" -eq 1 ]; then
+  echo "==> Cleaning generated entries in target... (skipped — verify-only mode)"
+else
 echo "==> Cleaning generated entries in target..."
 # Every top-level entry the converter emits (harness dirs + root files).
 # .windsurf/ is kept in the cleanup list for legacy bundles; the converter now
@@ -129,14 +148,23 @@ if [ -L "$TARGET/.github" ]; then
 else
   rm -rf "$TARGET/.github/instructions"         # real .github — clear only the harness output
 fi
+fi
 
 # 3. Install the ENTIRE bundle into the target.
 #    Iterate every top-level bundle entry. Each entry is installed whole — either
 #    copied or symlinked into the target. The ONE special case is .github: a project
 #    may keep its own real .github/ (e.g. workflows), so only .github/instructions is
 #    deployed and merged, never clobbering the rest of .github.
+#    Skipped in verify-only mode: the target under audit must not be touched.
+if [ "$VERIFY_ONLY" -eq 1 ]; then
+  echo "==> Installing all bundle entries... (skipped — verify-only mode)"
+else
 echo "==> Installing all bundle entries..."
-cd "$BUNDLE"
+# pushd (not cd): the working directory is restored afterwards so the
+# verification globs below can be qualified explicitly (Trello DLcsp665 — the
+# bare cd made later globs resolve against the bundle, "verifying" files that
+# were never installed).
+pushd "$BUNDLE" >/dev/null
 
 install_count=0
 
@@ -201,8 +229,10 @@ for entry in *; do
   fi
 done
 shopt -u dotglob nullglob
+popd >/dev/null
 
 echo "  installed $install_count top-level bundle entries"
+fi
 
 # 3b. Guard: every installed entry must exist and must not be a dangling
 #     symlink. A symlink install that points at a toolkit bundle that is
@@ -226,35 +256,80 @@ if [ "$dangling" -ne 0 ]; then
 fi
 echo "  ok: no dangling entries"
 
-# 4. Verify referenced paths resolve (validate against target dir, across ALL
-#    emitted rule files — not just AGENTS.md: an agent that reads
-#    .claude/rules/general.md must not hit a dangling reference either).
-#    Fatal: missing cross-repo references (../…) and missing rule documents
-#    (.md/.mdx/.rules/.json). Warn-only: build outputs and tool artifacts
-#    (dist/, node_modules/, .venv/… exist only after a local build).
-echo "==> Verifying references..."
+# 4. Verify the INSTALLED files in the target — not the bundle (Trello DLcsp665:
+#    the previous implementation expanded these globs against the bundle cwd, so
+#    step 4 "verified" bundle files that were never installed; in copy mode any
+#    divergence between bundle and target went undetected). The globs are
+#    expanded against the BUNDLE — the record of what should have been
+#    installed — and every match must exist in the TARGET with byte-identical
+#    content (cmp, equivalent to comparing sha256 digests). In symlink mode the
+#    comparison reads through the link, also catching dangling installs.
+#    Globs are recursive (**) so nested rule subdirectories are verified too.
+#    A bundle with rule files but zero verified target files is fatal — missing
+#    glob matches are never treated as success.
+echo "==> Verifying installed files in target against bundle..."
+shopt -s globstar nullglob
 RULE_FILE_GLOBS=(
   "AGENTS.md"
-  ".claude/CLAUDE.md" ".claude/rules/"*.md
-  ".agent/rules/"*.md
-  ".clinerules/"*.md
-  ".roo/rules/"*.md
-  ".devin/rules/"*.md
-  ".kilocode/rules/"*.md
-  ".kilo/rules/"*.md
-  ".gemini/"*.md
-  ".qwen/"*.md
-  ".github/instructions/"*.md
-  ".cursor/rules/"*.mdc
-  ".kiro/steering/"*.md
-  ".qoder/rules/"*.md
-  ".augment/rules/"*.md
+  ".claude/CLAUDE.md" ".claude/rules/**/*.md"
+  ".agent/rules/**/*.md"
+  ".clinerules/**/*.md"
+  ".roo/rules/**/*.md"
+  ".devin/rules/**/*.md"
+  ".kilocode/rules/**/*.md"
+  ".kilo/rules/**/*.md"
+  ".gemini/**/*.md"
+  ".qwen/**/*.md"
+  ".github/instructions/**/*.md"
+  ".cursor/rules/**/*.mdc"
+  ".kiro/steering/**/*.md"
+  ".qoder/rules/**/*.md"
+  ".augment/rules/**/*.md"
   ".junie/AGENTS.md"
-  ".trae/rules/"*.md
+  ".trae/rules/**/*.md"
   ".rules"
   "CODEBUDDY.md"
 )
-env "${PY_ENV[@]}" "$PY" - "$TARGET" "${RULE_FILE_GLOBS[@]}" <<'PYEOF'
+verify_total=0
+verify_fail=0
+TARGET_RULE_FILES=()
+for g in "${RULE_FILE_GLOBS[@]}"; do
+  for bundle_file in "$BUNDLE"/$g; do
+    [ -f "$bundle_file" ] || continue
+    rel="${bundle_file#"$BUNDLE/"}"
+    target_file="$TARGET/$rel"
+    verify_total=$((verify_total + 1))
+    if [ ! -f "$target_file" ]; then
+      echo "  MISSING in target: $rel" >&2
+      verify_fail=$((verify_fail + 1))
+      continue
+    fi
+    if ! cmp -s "$bundle_file" "$target_file"; then
+      echo "  CONTENT MISMATCH: $rel" >&2
+      verify_fail=$((verify_fail + 1))
+    fi
+    TARGET_RULE_FILES+=("$target_file")
+  done
+done
+shopt -u globstar nullglob
+if [ "$verify_total" -eq 0 ]; then
+  echo "Error: no rule files found in the bundle for verification — bundle is empty or incomplete: $BUNDLE" >&2
+  exit 1
+fi
+if [ "$verify_fail" -ne 0 ]; then
+  echo "Error: $verify_fail of $verify_total installed file(s) missing in target or diverging from the bundle: $TARGET" >&2
+  exit 1
+fi
+echo "  ok: $verify_total installed files match the bundle"
+
+# 4b. Verify referenced paths resolve (validate against the target dir, reading
+#     the INSTALLED target files collected above — not the bundle: an agent that
+#     reads .claude/rules/general.md must not hit a dangling reference either).
+#     Fatal: missing cross-repo references (../…) and missing rule documents
+#     (.md/.mdx/.rules/.json). Warn-only: build outputs and tool artifacts
+#     (dist/, node_modules/, .venv/… exist only after a local build).
+echo "==> Verifying references..."
+env "${PY_ENV[@]}" "$PY" - "$TARGET" "${TARGET_RULE_FILES[@]}" <<'PYEOF'
 import sys
 from harness_converter.converter import extract_file_paths_from_content, validate_file_path
 base = sys.argv[1]
