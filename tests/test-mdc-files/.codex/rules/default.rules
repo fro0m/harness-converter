@@ -9,7 +9,7 @@
 
 # Example: allow read-only git commands outside the sandbox.
 # prefix_rule(
-#     name = "git_read",
-#     lock = "allow",
 #     pattern = ["git status", "git log"],
+#     decision = "allow",
+#     justification = "Read-only git inspection commands",
 # )

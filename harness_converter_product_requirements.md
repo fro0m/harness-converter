@@ -4,7 +4,7 @@
 ## 1. Introduction
 
 *   **Purpose**: The Harness Converter is a multi-stage command-line tool that converts AI coding rules and instruction files (harnesses) among different IDEs and AI agentic environments. It processes template-based rule files through variable substitution, validation, and format conversion to generate ready-to-use rules for different AI-powered code editors and assistants. This ensures that a single source of truth for coding rules and instructions can be parameterized and deployed across multiple development environments.
-*   **Target Audience**: Developers and teams who use multiple AI coding tools (like VS Code Copilot, Roo Code, Windsurf, and Cline) and want to maintain a consistent, parameterized set of custom instructions across all of them.
+*   **Target Audience**: Developers and teams who use multiple AI coding tools (like VS Code Copilot, Cursor, Devin Desktop, Roo Code, Claude Code, Codex, Cline, and Kilo Code) and want to maintain a consistent, parameterized set of custom instructions across all of them.
 *   **Scope**: This document covers the 4-stage processing pipeline of the Harness Converter: template variable substitution, validation, format conversion, and deployment to target directories.
 
 ## 2. Goals and Objectives
@@ -79,13 +79,19 @@ The Harness Converter follows a 4-stage processing pipeline:
     *   Validate existence and accessibility of referenced paths
     *   Detailed error reporting for invalid references
 *   **Format Conversion**:
-    *   Convert from Cursor IDE MDC source format to VS Code instruction files (`.instructions.md`)
+    *   Convert from Cursor IDE MDC source format to VS Code instruction files (`.instructions.md`) — shared by Visual Studio + GitHub Copilot, which reads the same `.github/instructions/` files
+    *   Convert to Cursor rules files (`.mdc` pass-through, `.cursor/rules/`)
+    *   Convert to Devin Desktop rules files (`.md` with YAML frontmatter, `.devin/rules/` — formerly Windsurf)
     *   Convert to Roo Code rules files (`.md`)
-    *   Convert to Windsurf rules files (`.md` with YAML frontmatter)
     *   Convert to Cline rules files (`.md`)
     *   Convert to Kilo Code rules files (`.md`)
     *   Convert to Gemini CLI rules files (`.md`)
+    *   Convert to Kiro steering files (`.md`, `.kiro/steering/`)
+    *   Convert to Qoder rules files (`.md`, `.qoder/rules/`)
+    *   Convert to TRAE rules files (`.md`, `.trae/rules/`)
+    *   Convert to Augment Code rules files (`.md`, `.augment/rules/`)
     *   Convert to Google Antigravity, Qwen Code, Claude Code, OpenAI Codex, and ZCode formats
+    *   Concatenate all rules into single-file targets: Codex `AGENTS.md` (shared with ZCode), Zed `.rules`, JetBrains Junie `.junie/AGENTS.md`, CodeBuddy `CODEBUDDY.md`
     *   Emit the Codex `.rules` command-policy scaffold (`.codex/rules/default.rules`)
 *   **Directory Management**:
     *   Process entire directory trees recursively
@@ -104,7 +110,7 @@ The Harness Converter follows a 4-stage processing pipeline:
     *   Template variable substitution with JSON configuration
     *   Missing variable error handling with operation cancellation
     *   Path validation and error reporting
-    *   Conversion to all eleven target formats
+    *   Conversion to all twenty target formats
     *   Codex `.rules` command-policy scaffold
     *   Smart output directory management
 *   **Should-have**: 
@@ -145,32 +151,40 @@ source_directory/
 └── cooked_rules_template/          # Stage 1 output (sibling to raw-rules-template)
 
 copy-content-to-prj-directory/
-├── .github/instructions/           # VS Code format
+├── .github/instructions/           # VS Code + Visual Studio format (shared)
+├── .cursor/rules/                  # Cursor format (pass-through .mdc)
+├── .devin/rules/                   # Devin Desktop format (formerly Windsurf)
 ├── .roo/rules/                     # Roo Code format
-├── .windsurf/rules/               # Windsurf format
-├── .clinerules/                   # Cline format
+├── .clinerules/                    # Cline format
 ├── .kilocode/rules/ + .kilo/rules/ # Kilo Code format (+ kilo.jsonc)
-├── .gemini/                       # Gemini CLI format
-├── .agent/rules/                  # Google Antigravity format
-├── .qwen/                         # Qwen Code format
-├── .claude/rules/                 # Claude Code format (+ .claude/CLAUDE.md)
-├── .codex/rules/default.rules     # Codex .rules command-policy scaffold
-└── AGENTS.md                      # OpenAI Codex + ZCode format (shared)
+├── .gemini/                        # Gemini CLI format
+├── .agent/rules/                   # Google Antigravity format
+├── .qwen/                          # Qwen Code format
+├── .claude/rules/                  # Claude Code format (+ .claude/CLAUDE.md)
+├── .kiro/steering/                 # Kiro format
+├── .qoder/rules/                   # Qoder format
+├── .trae/rules/                    # TRAE format
+├── .augment/rules/                 # Augment Code format
+├── .junie/AGENTS.md                # JetBrains Junie format (all rules concatenated)
+├── .rules                          # Zed format (all rules concatenated)
+├── CODEBUDDY.md                    # CodeBuddy format (all rules concatenated)
+├── .codex/rules/default.rules      # Codex .rules command-policy scaffold
+└── AGENTS.md                       # OpenAI Codex + ZCode format (shared)
 ```
 
 #### Format Documentation References
-*   **.github/instructions/** (VS Code format):
-    *   [GitHub Copilot Chat Documentation](https://docs.github.com/en/copilot/using-github-copilot/github-copilot-chat)
-    *   [GitHub Copilot in Your IDE](https://docs.github.com/en/copilot/using-github-copilot/github-copilot-in-your-ide)
-    *   [VS Code Copilot Chat Documentation](https://code.visualstudio.com/docs/copilot/chat)
+*   **.github/instructions/** (VS Code + Visual Studio format):
+    *   [VS Code Custom Instructions](https://code.visualstudio.com/docs/agent-customization/custom-instructions)
+    *   [Visual Studio Copilot Chat Context](https://learn.microsoft.com/en-us/visualstudio/ide/copilot-chat-context)
+    *   [GitHub Copilot Repository Custom Instructions](https://docs.github.com/copilot/customizing-copilot/adding-repository-custom-instructions-for-github-copilot)
+*   **.cursor/rules/** (Cursor format):
+    *   [Cursor Rules Documentation](https://cursor.com/docs/context/rules)
+*   **.devin/rules/** (Devin Desktop format, formerly Windsurf):
+    *   [Devin Desktop FAQ](https://docs.devin.ai/desktop/devin-desktop-faq)
 *   **.roo/rules/** (Roo Code format):
     *   [Roo Code Rules Configuration](https://docs.roocode.ai/configuration/rules)
     *   [Roo Code Custom Instructions](https://docs.roocode.ai/advanced/custom-instructions)
     *   [Roo Code Rules Configuration Wiki](https://github.com/roo-code/roo/wiki/Rules-Configuration)
-*   **.windsurf/rules/** (Windsurf format):
-    *   [Windsurf Customization Rules](https://docs.windsurf.ai/customization/rules)
-    *   [Windsurf Configuration Instructions](https://docs.windsurf.ai/configuration/instructions)
-    *   [Windsurf Custom Rules Documentation](https://windsurf.ai/docs/custom-rules)
 *   **.clinerules/** (Cline format):
     *   [Cline Rules Documentation](https://github.com/saoudrizwan/cline/blob/main/docs/rules.md)
     *   [Cline Customization Documentation](https://github.com/saoudrizwan/cline/blob/main/docs/customization.md)
@@ -179,6 +193,22 @@ copy-content-to-prj-directory/
     *   [Google AI System Instructions](https://ai.google.dev/docs/system_instructions)
     *   [Gemini CLI Configuration](https://github.com/google-gemini/gemini-cli/blob/main/docs/config.md)
     *   [System Instruction Python Tutorial](https://ai.google.dev/tutorials/system_instruction_python)
+*   **.kilo/rules/** (Kilo Code format):
+    *   [Kilo Custom Rules](https://kilo.ai/docs/customize/custom-rules)
+*   **.kiro/steering/** (Kiro format):
+    *   [Kiro Steering Documentation](https://kiro.dev/docs/steering/)
+*   **.qoder/rules/** (Qoder format):
+    *   [Qoder Rules](https://docs.qoder.com/user-guide/rules)
+*   **.trae/rules/** (TRAE format):
+    *   [TRAE Rules](https://docs.trae.ai/ide/rules)
+*   **.augment/rules/** (Augment Code format):
+    *   [Augment Guidelines and Rules](https://docs.augmentcode.com/setup-augment/guidelines)
+*   **.junie/AGENTS.md** (JetBrains Junie format):
+    *   [Junie Guidelines and Memory](https://junie.jetbrains.com/docs/guidelines-and-memory.html)
+*   **.rules** (Zed format):
+    *   [Zed AI Rules](https://zed.dev/docs/ai/rules)
+*   **CODEBUDDY.md** (CodeBuddy format):
+    *   [CodeBuddy IDE Rules](https://www.codebuddy.ai/docs/ide/User-guide/Rules)
 
 Note: Stage 2 validation errors are reported to standard output, not saved to a file.
 
