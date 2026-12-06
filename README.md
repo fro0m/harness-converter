@@ -20,6 +20,10 @@ Stop copy-pasting your project rules between `.cursor/rules/`, `CLAUDE.md`, `.gi
 
 ---
 
+> Scope: what the converter does and how to run, install and develop with it.
+> Structure: why, supported tools, quick start, how it works, usage, installing a converted harness, FAQ, development. Not here: the Ubego rules it converts (the AI toolkits) and the generated harnesses. Read this declaration before you add to the document
+> (`software-developers-onboarding/product_development_workflow.md` §11).
+
 ## Why
 
 Every AI coding tool invented its own rules format:
